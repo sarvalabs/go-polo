@@ -261,12 +261,8 @@ func fuzzAny(val *Any, c fuzz.Continue) {
 		}
 	}
 
+	// A Polorizer without elements gives Any{0}: a WireNull decodes into Any{0}
 	*val = polorizer.Bytes()
-
-	// A WireNull decodes into a nil Any
-	if IsWireType(*val, WireNull) {
-		*val = nil
-	}
 }
 
 func fuzzRaw(val *Raw, c fuzz.Continue) {
@@ -1096,6 +1092,7 @@ func TestNullWire(t *testing.T) {
 			"Bytes":   new([4]byte),
 			"Struct":  new(Object),
 			"BigInt":  new(big.Int),
+			"Raw":     new(Raw),
 		}
 
 		for name, target := range targets {
@@ -1118,8 +1115,6 @@ func TestNullWire(t *testing.T) {
 			"Bytes":    &[]byte{1},
 			"Map":      &map[string]string{"a": "b"},
 			"Document": &Document{"a": Raw{0}},
-			"Any":      &Any{3, 5},
-			"Raw":      &Raw{3, 5},
 		}
 
 		for name, target := range targets {
@@ -1128,6 +1123,19 @@ func TestNullWire(t *testing.T) {
 				assert.True(t, reflect.ValueOf(target).Elem().IsNil())
 			})
 		}
+	})
+
+	// A WireNull sets an Any to the Null element. The Any is a wire that decodes later
+	t.Run("Any", func(t *testing.T) {
+		target := Any{3, 5}
+
+		require.NoError(t, Depolorize(&target, wire))
+		require.Equal(t, Any{0}, target)
+
+		var pointer *uint64
+
+		require.NoError(t, Depolorize(&pointer, target))
+		require.Nil(t, pointer)
 	})
 }
 
@@ -1232,31 +1240,31 @@ func TestIncompatibleWireType(t *testing.T) {
 			"WireTrue -> float32",
 			[]byte{2},
 			new(float32),
-			IncompatibleWireError{msg: "unexpected wiretype 'true'. expected one of: {null, float}"},
+			IncompatibleWireError{msg: "unexpected wiretype 'true'. expected one of: {float}"},
 		},
 		{
 			"WireNegInt -> float64",
 			[]byte{4, 1},
 			new(float64),
-			IncompatibleWireError{msg: "unexpected wiretype 'negint'. expected one of: {null, float}"},
+			IncompatibleWireError{msg: "unexpected wiretype 'negint'. expected one of: {float}"},
 		},
 		{
 			"WireFloat -> string",
 			[]byte{7, 111, 114, 97, 110, 103, 101},
 			new(string),
-			IncompatibleWireError{msg: "unexpected wiretype 'float'. expected one of: {null, word}"},
+			IncompatibleWireError{msg: "unexpected wiretype 'float'. expected one of: {word}"},
 		},
 		{
 			"WirePosInt -> bool",
 			[]byte{3, 44},
 			new(bool),
-			IncompatibleWireError{msg: "unexpected wiretype 'posint'. expected one of: {null, true, false}"},
+			IncompatibleWireError{msg: "unexpected wiretype 'posint'. expected one of: {true, false}"},
 		},
 		{
 			"WireTrue -> uint64",
 			[]byte{2},
 			new(uint64),
-			IncompatibleWireError{msg: "unexpected wiretype 'true'. expected one of: {null, posint}"},
+			IncompatibleWireError{msg: "unexpected wiretype 'true'. expected one of: {posint}"},
 		},
 		{
 			"WireNegInt -> []string",
@@ -1274,7 +1282,7 @@ func TestIncompatibleWireType(t *testing.T) {
 			"WirePosInt -> [4]string",
 			[]byte{3, 45, 22},
 			new([4]string),
-			IncompatibleWireError{msg: "unexpected wiretype 'posint'. expected one of: {null, pack}"},
+			IncompatibleWireError{msg: "unexpected wiretype 'posint'. expected one of: {pack}"},
 		},
 		{
 			"WireRaw -> map[string]string",
@@ -1286,43 +1294,43 @@ func TestIncompatibleWireType(t *testing.T) {
 			"WireFloat -> big.Int",
 			[]byte{7, 45, 22, 56, 34},
 			new(big.Int),
-			IncompatibleWireError{msg: "unexpected wiretype 'float'. expected one of: {null, posint, negint}"},
+			IncompatibleWireError{msg: "unexpected wiretype 'float'. expected one of: {posint, negint}"},
 		},
 		{
 			"WirePosInt -> struct",
 			[]byte{3, 45, 22},
 			new(*IntegerObject),
-			IncompatibleWireError{msg: "unexpected wiretype 'posint'. expected one of: {null, pack}"},
+			IncompatibleWireError{msg: "unexpected wiretype 'posint'. expected one of: {pack}"},
 		},
 		{
 			"struct field: WirePosInt -> string",
 			[]byte{14, 95, 3, 3, 3, 3, 3},
 			&WordObject{},
-			IncompatibleWireError{msg: "struct field [polo.WordObject.A <string>]: incompatible wire: unexpected wiretype 'posint'. expected one of: {null, word}"},
+			IncompatibleWireError{msg: "struct field [polo.WordObject.A <string>]: incompatible wire: unexpected wiretype 'posint'. expected one of: {word}"},
 		},
 		{
 			"struct field: WireFalse -> int",
 			[]byte{14, 95, 1, 0, 0, 0, 0},
 			&IntegerObject{},
-			IncompatibleWireError{msg: "struct field [polo.IntegerObject.A <int>]: incompatible wire: unexpected wiretype 'false'. expected one of: {null, posint, negint}"},
+			IncompatibleWireError{msg: "struct field [polo.IntegerObject.A <int>]: incompatible wire: unexpected wiretype 'false'. expected one of: {posint, negint}"},
 		},
 		{
 			"struct from document with DocStruct disabled",
 			[]byte{13, 47, 6, 21, 65, 1},
 			&IntegerObject{},
-			IncompatibleWireError{msg: "unexpected wiretype 'document'. expected one of: {null, pack}"},
+			IncompatibleWireError{msg: "unexpected wiretype 'document'. expected one of: {pack}"},
 		},
 		{
 			"document field: WireFloat -> string",
 			[]byte{13, 95, 7, 53, 86, 133, 1, 102, 97, 114, 3, 123, 102, 111, 111, 6, 98, 97, 114},
 			new(Document),
-			IncompatibleWireError{msg: "unexpected wiretype 'float'. expected one of: {null, word}"},
+			IncompatibleWireError{msg: "unexpected wiretype 'float'. expected one of: {word}"},
 		},
 		{
 			"WireNegInt -> []uint64",
 			[]byte{14, 31, 4, 132},
 			new([]uint64),
-			IncompatibleWireError{msg: "unexpected wiretype 'negint'. expected one of: {null, posint}"},
+			IncompatibleWireError{msg: "unexpected wiretype 'negint'. expected one of: {posint}"},
 		},
 		{
 			"WireWord -> []byte",
@@ -1719,8 +1727,10 @@ func TestSpecialBytes(t *testing.T) {
 			})
 			require.NoError(t, err)
 
+			// The error is the same as for a [32]byte that the reflective decoder decodes
 			_, err = depolorizer.DepolorizeBytes32()
-			require.EqualError(t, err, "incompatible value error: excess data for 32-byte array")
+			require.EqualError(t, err, "incompatible wire: mismatched data length for byte array")
+			require.ErrorAs(t, err, new(IncompatibleWireError))
 		})
 
 		t.Run("Short", func(t *testing.T) {
@@ -1728,7 +1738,11 @@ func TestSpecialBytes(t *testing.T) {
 			require.NoError(t, err)
 
 			_, err = depolorizer.DepolorizeBytes32()
-			require.EqualError(t, err, "incompatible value error: insufficient data for 32-byte array")
+			require.EqualError(t, err, "incompatible wire: mismatched data length for byte array")
+			require.ErrorAs(t, err, new(IncompatibleWireError))
+
+			// The reflective decoder gives the same error
+			require.EqualError(t, Depolorize(new([32]byte), []byte{6, 255}), err.Error())
 		})
 
 		t.Run("Null", func(t *testing.T) {
@@ -1744,7 +1758,7 @@ func TestSpecialBytes(t *testing.T) {
 			require.NoError(t, err)
 
 			_, err = depolorizer.DepolorizeBytes32()
-			require.EqualError(t, err, "incompatible wire: unexpected wiretype 'posint'. expected one of: {null, word}")
+			require.EqualError(t, err, "incompatible wire: unexpected wiretype 'posint'. expected one of: {word}")
 		})
 
 		t.Run("Insufficient", func(t *testing.T) {

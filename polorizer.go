@@ -200,10 +200,13 @@ func (polorizer *Polorizer) PolorizeBigInt(value *big.Int) {
 }
 
 // PolorizeRaw encodes a Raw into the Polorizer. Encodes the Raw with the wire type being WireRaw.
-// No check is performed on the Raw wire, and is assumed to be a valid POLO Wire. A nil Raw = Raw{0}.
+// No check is performed on the Raw wire, and is assumed to be a valid POLO Wire.
+//
+// A Raw always holds a wire, so a nil Raw is the same as Raw{0}: a WireRaw that holds a Null (05 00).
+// It is not a WireNull. Polorize writes a nil Raw in the same way.
 // USE WITH CAUTION: Encoding unsupported wire formats, will lead to serialization failures
 func (polorizer *Polorizer) PolorizeRaw(value Raw) {
-	// If raw value is nil, encode WireNull
+	// A nil Raw holds a Null
 	if value == nil {
 		value = Raw{0}
 	}
@@ -321,7 +324,15 @@ func (polorizer *Polorizer) polorizeDocument(document Document) {
 
 // structIntoDoc encodes each field of a struct into a Document. The key of each exported field that is
 // not skipped is the field name or the name in the polo tag. Each value has the form of its own type.
-func structIntoDoc(value reflect.Value) (Document, error) {
+//
+// A field value keeps the type of the field, as in a pack. Thus, a nil interface with a Polorize method
+// is a WireNull. A field of an interface type without a Polorize method (for example, any) depends on
+// the caller:
+//   - held is not set for the encoder of a DocumentStruct. The field is an error, as in a pack: the decoder
+//     rejects an interface target, so the encoder must not write a wire that does not decode into the type.
+//   - held is set for PolorizeDocument, which only converts values into a Document. The field
+//     is encoded as the value that it holds, as a value of a map[string]any is.
+func structIntoDoc(value reflect.Value, held bool) (Document, error) {
 	info := getStructInfo(value.Type())
 
 	// A key that is not valid UTF-8, or two fields with the same key
@@ -333,7 +344,12 @@ func structIntoDoc(value reflect.Value) (Document, error) {
 	doc := make(Document, len(info.fields))
 
 	for _, field := range info.fields {
-		if err := doc.Set(field.key, value.Field(field.index).Interface()); err != nil {
+		element := value.Field(field.index)
+		if held {
+			element = heldValue(element)
+		}
+
+		if err := setDocumentValue(doc, field.key, element); err != nil {
 			return nil, fmt.Errorf("could not encode into document: %w", err)
 		}
 	}
@@ -341,6 +357,20 @@ func structIntoDoc(value reflect.Value) (Document, error) {
 	return doc, nil
 }
 
+// heldValue returns the value that an interface without a Polorize method holds (for example, the value
+// in an any). All other values are returned as they are, so they keep their type: a nil interface with
+// a Polorize method stays an interface, and it is encoded as a WireNull.
+func heldValue(value reflect.Value) reflect.Value {
+	if value.Kind() == reflect.Interface && !value.Type().Implements(polorizableType) {
+		return value.Elem()
+	}
+
+	return value
+}
+
+// strMapIntoDoc encodes each value of a map with string keys into a Document, for PolorizeDocument.
+// A value of an interface type without a Polorize method (for example, in a map[string]any) is encoded
+// as the value that it holds (see heldValue).
 func strMapIntoDoc(value reflect.Value) (Document, error) {
 	// Create a new Document object with enough space for the map elements
 	doc := make(Document, value.Len())
@@ -352,7 +382,7 @@ func strMapIntoDoc(value reflect.Value) (Document, error) {
 			return nil, fmt.Errorf("could not encode into document: %w", invalidUTF8ValueError())
 		}
 
-		if err := doc.Set(k.String(), value.MapIndex(k).Interface()); err != nil {
+		if err := setDocumentValue(doc, k.String(), heldValue(value.MapIndex(k))); err != nil {
 			return nil, fmt.Errorf("could not encode into document: %w", err)
 		}
 	}
@@ -480,7 +510,8 @@ func (polorizer *Polorizer) polorizeStructValue(value reflect.Value) error {
 	// A DocumentStruct is a document
 	if getStructInfo(t).document {
 		// Encode the struct into a Document
-		doc, err := structIntoDoc(value)
+		// (a field of an interface type without a Polorize method is an error, as in a pack)
+		doc, err := structIntoDoc(value, false)
 		if err != nil {
 			return err
 		}
@@ -600,6 +631,14 @@ func (polorizer *Polorizer) polorizeValue(value reflect.Value) (err error) {
 
 	// Slice Value
 	case reflect.Slice:
+		// Raw Bytes. This check is before the nil check: a Raw always holds a wire,
+		// so a nil Raw is a WireRaw that holds a Null, and not a WireNull (see PolorizeRaw)
+		if value.Type() == rawType {
+			polorizer.PolorizeRaw(value.Bytes())
+
+			return nil
+		}
+
 		// Nil Slice
 		if value.IsNil() {
 			polorizer.PolorizeNull()
@@ -608,15 +647,8 @@ func (polorizer *Polorizer) polorizeValue(value reflect.Value) (err error) {
 		}
 
 		// Any Bytes
-		if value.Type() == reflect.TypeOf(Any{}) {
+		if value.Type() == anyType {
 			return polorizer.PolorizeAny(value.Bytes())
-		}
-
-		// Raw Bytes
-		if value.Type() == reflect.TypeOf(Raw{}) {
-			polorizer.PolorizeRaw(value.Bytes())
-
-			return nil
 		}
 
 		// Byte Slice

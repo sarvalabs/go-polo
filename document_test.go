@@ -244,7 +244,7 @@ func TestDocument_Get(t *testing.T) {
 	// Attempt to retrieve object from a field with wrong type from Document.
 	// Test error string
 	err = doc.Get("bar", &foo)
-	assert.EqualError(t, err, "document value could not be decoded for key 'bar': incompatible wire: unexpected wiretype 'word'. expected one of: {null, posint, negint}") //nolint:lll
+	assert.EqualError(t, err, "document value could not be decoded for key 'bar': incompatible wire: unexpected wiretype 'word'. expected one of: {posint, negint}") //nolint:lll
 }
 
 //nolint:lll
@@ -548,14 +548,14 @@ func TestDocument_DecodeToStruct(t *testing.T) {
 			[]byte{14, 47, 3, 19, 54, 89},
 			new(docObject),
 			new(docObject),
-			"incompatible wire: unexpected wiretype 'pack'. expected one of: {null, document}",
+			"incompatible wire: unexpected wiretype 'pack'. expected one of: {document}",
 		},
 		{
 			"document for a struct that is not a document struct",
 			[]byte{13, 95, 6, 53, 86, 133, 1, 98, 111, 111, 3, 54, 102, 111, 111, 3, 89},
 			new(Object),
 			new(Object),
-			"incompatible wire: unexpected wiretype 'document'. expected one of: {null, pack}",
+			"incompatible wire: unexpected wiretype 'document'. expected one of: {pack}",
 		},
 		{
 			"document for a string map",
@@ -576,14 +576,14 @@ func TestDocument_DecodeToStruct(t *testing.T) {
 			[]byte{13, 95, 7, 53, 86, 133, 1, 98, 111, 111, 3, 54, 102, 111, 111, 3, 89},
 			new(docObject),
 			new(docObject),
-			"incompatible wire: unexpected wiretype 'float'. expected one of: {null, word}",
+			"incompatible wire: unexpected wiretype 'float'. expected one of: {word}",
 		},
 		{
 			"malformed fields",
 			[]byte{13, 47, 6, 53, 98, 111, 111, 142},
 			new(docObject),
 			new(docObject),
-			"malformed tag: varint terminated prematurely",
+			"incompatible wire: struct field [polo.docObject.A <int>]: malformed tag: varint terminated prematurely",
 		},
 		{
 			"non raw value",
@@ -597,7 +597,7 @@ func TestDocument_DecodeToStruct(t *testing.T) {
 			[]byte{13, 47, 6, 53, 98, 111, 111, 6, 1, 44},
 			new(docObject),
 			new(docObject),
-			"incompatible wire: struct field [polo.docObject.A <int>]: incompatible wire: unexpected wiretype 'word'. expected one of: {null, posint, negint}", //nolint:lll
+			"incompatible wire: struct field [polo.docObject.A <int>]: incompatible wire: unexpected wiretype 'word'. expected one of: {posint, negint}", //nolint:lll
 		},
 	}
 
@@ -717,9 +717,9 @@ func TestDocument_DeepStructs(t *testing.T) {
 	// and docObject3 rejects the pack of Object2 in its field B (docObject2 is a document).
 	shallowDecoded := new(Object3)
 	require.EqualError(t, Depolorize(shallowDecoded, shallowEncoded),
-		"incompatible wire: unexpected wiretype 'document'. expected one of: {null, pack}")
+		"incompatible wire: unexpected wiretype 'document'. expected one of: {pack}")
 	require.EqualError(t, Depolorize(new(docObject3), shallowEncoded),
-		"incompatible wire: struct field [polo.docObject3.B <polo.docObject2>]: incompatible wire: unexpected wiretype 'pack'. expected one of: {null, document}")
+		"incompatible wire: struct field [polo.docObject3.B <polo.docObject2>]: incompatible wire: unexpected wiretype 'pack'. expected one of: {document}")
 
 	// Decode the object from the shallow doc-encoded wire.
 	// Decode the wire into a Document, and decode each field from the Document

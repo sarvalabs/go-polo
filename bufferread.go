@@ -121,12 +121,9 @@ func (rb readbuffer) checkAny() error {
 	return rb.checkEmpty()
 }
 
-// asAny returns the readbuffer as an Any. A WireNull is a nil Any.
+// asAny returns the readbuffer as an Any: the tag of the element and its data.
+// A WireNull is Any{0}. Thus, the Any is always a wire that can be decoded later.
 func (rb readbuffer) asAny() Any {
-	if rb.wire == WireNull {
-		return nil
-	}
-
 	return rb.bytes()
 }
 
@@ -150,7 +147,7 @@ func (rb readbuffer) decodeBool() (bool, error) {
 	case WireNull:
 		return false, nullValueError()
 	default:
-		return false, IncompatibleWireType(rb.wire, WireNull, WireTrue, WireFalse)
+		return false, IncompatibleWireType(rb.wire, WireTrue, WireFalse)
 	}
 }
 
@@ -169,41 +166,31 @@ func (rb readbuffer) decodeBytes() ([]byte, error) {
 	}
 }
 
-// decodeByteArray decodes the bytes for a byte array of the given length. An array
+// decodeByteArray decodes the bytes for a byte array of the given length from a WireWord. An array
 // cannot be nil, so a WireNull is an error, and the data must have exactly the length (C5).
 func (rb readbuffer) decodeByteArray(length int) ([]byte, error) {
-	if rb.wire == WireNull {
+	switch rb.wire {
+	case WireWord:
+		if len(rb.data) != length {
+			return nil, IncompatibleWireError{msg: "mismatched data length for byte array"}
+		}
+
+		return rb.data, nil
+
+	// An array cannot be nil
+	case WireNull:
 		return nil, nullValueError()
+	default:
+		return nil, IncompatibleWireType(rb.wire, WireWord)
 	}
-
-	data, err := rb.decodeBytes()
-	if err != nil {
-		return nil, err
-	}
-
-	if len(data) != length {
-		return nil, IncompatibleWireError{msg: "mismatched data length for byte array"}
-	}
-
-	return data, nil
 }
 
 // decodeBytes32 decodes a 32-byte array. A WireNull is an error and the data must have exactly 32 bytes.
+// The errors are the same as for a [32]byte that the reflective decoder decodes.
 func (rb readbuffer) decodeBytes32() ([32]byte, error) {
-	if rb.wire == WireNull {
-		return [32]byte{}, nullValueError()
-	}
-
-	value, err := rb.decodeBytes()
+	value, err := rb.decodeByteArray(32)
 	if err != nil {
 		return [32]byte{}, err
-	}
-
-	switch {
-	case len(value) > 32:
-		return [32]byte{}, IncompatibleValueError{msg: "excess data for 32-byte array"}
-	case len(value) < 32:
-		return [32]byte{}, IncompatibleValueError{msg: "insufficient data for 32-byte array"}
 	}
 
 	return [32]byte(value), nil
@@ -223,13 +210,19 @@ func (rb readbuffer) decodeString() (string, error) {
 	case WireNull:
 		return "", nullValueError()
 	default:
-		return "", IncompatibleWireType(rb.wire, WireNull, WireWord)
+		return "", IncompatibleWireType(rb.wire, WireWord)
 	}
 }
 
-// magnitude returns the big-endian magnitude of an integer wire that has at most 8 bytes.
-// The magnitude must be minimal: it has no leading zero byte, so zero has no data (C3).
-func (rb readbuffer) magnitude() (uint64, error) {
+// magnitude returns the big-endian magnitude of an integer wire for an integer of the given size in bytes
+// (at most 8). The data must not have more bytes than the size. The magnitude must be minimal: it has no
+// leading zero byte, so zero has no data (C3).
+func (rb readbuffer) magnitude(size int) (uint64, error) {
+	// Check that the data does not overflow for the size
+	if len(rb.data) > size {
+		return 0, IncompatibleValueError{msg: fmt.Sprintf("excess data for %v-bit integer", size*8)}
+	}
+
 	if len(rb.data) > 0 && rb.data[0] == 0 {
 		return 0, IncompatibleWireError{msg: "leading zero byte in integer"}
 	}
@@ -241,22 +234,19 @@ func (rb readbuffer) magnitude() (uint64, error) {
 	return binary.BigEndian.Uint64(buffer[:]), nil
 }
 
-// decodeUint decodes an unsigned integer of the given size in bytes (1, 2, 4 or 8) from a WirePosInt
+// decodeUint decodes an unsigned integer of the given size in bytes (1, 2, 4 or 8) from a WirePosInt.
+// The wire type is examined before the length of the data, so an element of another wire type
+// always gives the wire type error.
 func (rb readbuffer) decodeUint(size int) (uint64, error) {
-	// Check that the data does not overflow for the size
-	if len(rb.data) > size {
-		return 0, IncompatibleValueError{msg: fmt.Sprintf("excess data for %v-bit integer", size*8)}
-	}
-
 	switch rb.wire {
 	case WirePosInt:
-		return rb.magnitude()
+		return rb.magnitude(size)
 
 	// An integer cannot be nil
 	case WireNull:
 		return 0, nullValueError()
 	default:
-		return 0, IncompatibleWireType(rb.wire, WireNull, WirePosInt)
+		return 0, IncompatibleWireType(rb.wire, WirePosInt)
 	}
 }
 
@@ -264,18 +254,14 @@ func (rb readbuffer) decodeUint(size int) (uint64, error) {
 // The magnitude of a WirePosInt must not exceed the maximum value of the size (GO-6). The magnitude of
 // a WireNegInt must not exceed the maximum + 1, which is the minimum value of the size (GO-1, GO-6).
 // A WireNegInt with a magnitude of zero (negative zero) is not canonical and is an error (C3).
+// The wire type is examined before the length of the data, as in decodeUint.
 func (rb readbuffer) decodeInt(size int) (int64, error) {
-	// Check that the data does not overflow for the size
-	if len(rb.data) > size {
-		return 0, IncompatibleValueError{msg: fmt.Sprintf("excess data for %v-bit integer", size*8)}
-	}
-
 	// The magnitude of the minimum value for the size (2^(bits-1))
 	limit := uint64(1) << (size*8 - 1)
 
 	switch rb.wire {
 	case WirePosInt:
-		magnitude, err := rb.magnitude()
+		magnitude, err := rb.magnitude(size)
 		if err != nil {
 			return 0, err
 		}
@@ -287,7 +273,7 @@ func (rb readbuffer) decodeInt(size int) (int64, error) {
 		return int64(magnitude), nil
 
 	case WireNegInt:
-		magnitude, err := rb.magnitude()
+		magnitude, err := rb.magnitude(size)
 		if err != nil {
 			return 0, err
 		}
@@ -307,7 +293,7 @@ func (rb readbuffer) decodeInt(size int) (int64, error) {
 	case WireNull:
 		return 0, nullValueError()
 	default:
-		return 0, IncompatibleWireType(rb.wire, WireNull, WirePosInt, WireNegInt)
+		return 0, IncompatibleWireType(rb.wire, WirePosInt, WireNegInt)
 	}
 }
 
@@ -326,7 +312,7 @@ func (rb readbuffer) decodeFloat32() (float32, error) {
 	case WireNull:
 		return 0, nullValueError()
 	default:
-		return 0, IncompatibleWireType(rb.wire, WireNull, WireFloat)
+		return 0, IncompatibleWireType(rb.wire, WireFloat)
 	}
 }
 
@@ -345,7 +331,7 @@ func (rb readbuffer) decodeFloat64() (float64, error) {
 	case WireNull:
 		return 0, nullValueError()
 	default:
-		return 0, IncompatibleWireType(rb.wire, WireNull, WireFloat)
+		return 0, IncompatibleWireType(rb.wire, WireFloat)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/big"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -332,19 +333,42 @@ func TestN1_NullIsNil(t *testing.T) {
 	})
 
 	t.Run("struct fields", func(t *testing.T) {
+		// A Null for each field, and a WireRaw that holds a Null for the Raw field (a Raw cannot be nil)
 		wire := packWire(func(p *Polorizer) {
-			for range 9 {
+			for index := range 9 {
+				if index == 7 {
+					p.PolorizeRaw(nil)
+
+					continue
+				}
+
 				p.PolorizeNull()
 			}
 		})
 
 		object := Object{
 			A: &customNullable{1}, B: new(uint64), C: []uint64{}, D: map[string]uint64{}, E: big.NewInt(1),
-			F: Document{}, G: Any{0}, H: Raw{0}, I: []byte{},
+			F: Document{}, G: Any{3, 5}, H: Raw{3, 5}, I: []byte{},
 		}
 
 		require.NoError(t, Depolorize(&object, wire))
-		require.Equal(t, Object{}, object)
+
+		// An Any and a Raw are not nil: they hold a Null, so that they can be decoded later
+		require.Equal(t, Object{G: Any{0}, H: Raw{0}}, object)
+
+		// The encoder writes the same wire for the zero value of the struct (a nil Any and a nil Raw)
+		encoded, err := Polorize(Object{})
+		require.NoError(t, err)
+		require.Equal(t, wire, encoded)
+
+		// A Null for the Raw field is an error
+		nulls := packWire(func(p *Polorizer) {
+			for range 9 {
+				p.PolorizeNull()
+			}
+		})
+
+		require.ErrorIs(t, Depolorize(new(Object), nulls), ErrNullValue)
 	})
 
 	t.Run("map values", func(t *testing.T) {
@@ -474,8 +498,6 @@ func TestN3_TypedMethods(t *testing.T) {
 			"Bytes":    func(d *Depolorizer) (any, error) { return d.DepolorizeBytes() },
 			"BigInt":   func(d *Depolorizer) (any, error) { return d.DepolorizeBigInt() },
 			"Document": func(d *Depolorizer) (any, error) { return d.DepolorizeDocument() },
-			"Any":      func(d *Depolorizer) (any, error) { return d.DepolorizeAny() },
-			"Raw":      func(d *Depolorizer) (any, error) { return d.DepolorizeRaw() },
 			"Packed":   func(d *Depolorizer) (any, error) { return d.DepolorizePacked() },
 		}
 
@@ -489,6 +511,16 @@ func TestN3_TypedMethods(t *testing.T) {
 				require.True(t, depolorizer.Done())
 			})
 		}
+	})
+
+	t.Run("Any", func(t *testing.T) {
+		// An Any holds the Null element. It is not nil
+		depolorizer := newNull(t)
+
+		value, err := depolorizer.DepolorizeAny()
+		require.NoError(t, err)
+		require.Equal(t, Any{0}, value)
+		require.True(t, depolorizer.Done())
 	})
 
 	t.Run("not nillable", func(t *testing.T) {
@@ -508,6 +540,7 @@ func TestN3_TypedMethods(t *testing.T) {
 			"Float32": func(d *Depolorizer) (any, error) { return d.DepolorizeFloat32() },
 			"Float64": func(d *Depolorizer) (any, error) { return d.DepolorizeFloat64() },
 			"Bytes32": func(d *Depolorizer) (any, error) { return d.DepolorizeBytes32() },
+			"Raw":     func(d *Depolorizer) (any, error) { return d.DepolorizeRaw() },
 		}
 
 		for name, method := range methods {
@@ -546,20 +579,33 @@ func TestN3_TypedMethods(t *testing.T) {
 	})
 
 	t.Run("nil raw", func(t *testing.T) {
-		// Polorize writes a nil Raw as a Null, and a Null decodes to a nil Raw
-		wire, err := Polorize(Raw(nil))
+		// A Raw always holds a wire. Polorize and PolorizeRaw write a nil Raw as a WireRaw
+		// that holds a Null (05 00), which is the wire of Raw{0}
+		for _, value := range []Raw{nil, {0}} {
+			wire, err := Polorize(value)
+			require.NoError(t, err)
+			require.Equal(t, []byte{5, 0}, wire)
+
+			polorizer := NewPolorizer()
+			polorizer.PolorizeRaw(value)
+			require.Equal(t, []byte{5, 0}, polorizer.Bytes())
+		}
+
+		// In a struct field, a list and a map value
+		wire, err := Polorize(struct {
+			A Raw
+			B []Raw
+			C map[string]Raw
+		}{nil, []Raw{nil}, map[string]Raw{"a": nil}})
 		require.NoError(t, err)
-		require.Equal(t, []byte{0}, wire)
+		require.Equal(t, hexWire(t, "0e3f05"+"1e"+"4e"+"00"+"1f0500"+"2f06156100"), wire)
 
-		raw := Raw{1}
+		// The wire decodes to Raw{0}, which decodes later as a Null
+		requireRoundtrip(t, []byte{5, 0}, Raw{0})
 
-		require.NoError(t, Depolorize(&raw, wire))
-		require.Nil(t, raw)
-
-		// PolorizeRaw writes a nil Raw as a WireRaw that holds a Null, which is a different wire
-		polorizer := NewPolorizer()
-		polorizer.PolorizeRaw(nil)
-		require.Equal(t, []byte{5, 0}, polorizer.Bytes())
+		// A nil pointer to a Raw is a Null: a *Raw is the optional Raw
+		requireRoundtrip(t, []byte{0}, (*Raw)(nil))
+		requireRoundtrip(t, []byte{5, 0}, &Raw{0})
 	})
 
 	t.Run("interface", func(t *testing.T) {
@@ -653,10 +699,14 @@ func TestCanonical_AnyEncode(t *testing.T) {
 		})
 	}
 
-	// Any{0} is accepted and gives the same wire as a nil Any, which decodes to nil (N1)
+	// Any{0} is accepted and gives the same wire as a nil Any. That wire decodes to Any{0}
 	wire, err := Polorize(struct{ X Any }{Any{0}})
 	require.NoError(t, err)
-	requireRoundtrip(t, wire, struct{ X Any }{})
+	requireRoundtrip(t, wire, struct{ X Any }{Any{0}})
+
+	nilWire, err := Polorize(struct{ X Any }{})
+	require.NoError(t, err)
+	require.Equal(t, wire, nilWire)
 
 	// The data of the other wire types is not examined, because its rules depend on the target type:
 	// 03 00 is a packed byte (PackedBytes) and 06 ff is bytes, but they are not an integer and a string
@@ -679,6 +729,221 @@ func TestCanonical_AnyEncode(t *testing.T) {
 // TestPolorizableInterface checks that an interface with a Polorize method encodes the value that it holds,
 // with the same wire as a field of the concrete type. A nil interface used to panic. An interface is
 // not a target for the decoder, so the wire decodes only into the concrete type.
+// TestAnyNull checks that an Any and a Raw from the decoder are never nil, so they always decode later:
+// an Any holds the Null element (00), and a Raw holds the wire of its element (00 for the element 05 00).
+func TestAnyNull(t *testing.T) {
+	t.Run("an Any from a Null decodes later", func(t *testing.T) {
+		// The procedure for a value of an interface type: decode into an Any, and decode the Any later
+		var element Any
+
+		require.NoError(t, Depolorize(&element, []byte{0}))
+		require.Equal(t, Any{0}, element)
+
+		pointer := new(uint64)
+
+		require.NoError(t, Depolorize(&pointer, element))
+		require.Nil(t, pointer)
+
+		// A target that cannot be nil rejects the Null of the Any
+		require.ErrorIs(t, Depolorize(new(uint64), element), ErrNullValue)
+	})
+
+	t.Run("at all levels", func(t *testing.T) {
+		type Object struct {
+			A Any
+			B []Any
+			C map[string]Any
+		}
+
+		wire := hexWire(t, "0e3f000e2e"+"1f00"+"2f061061")
+
+		var object Object
+
+		require.NoError(t, Depolorize(&object, wire))
+		require.Equal(t, Object{Any{0}, []Any{{0}}, map[string]Any{"a": {0}}}, object)
+
+		for _, element := range []Any{object.A, object.B[0], object.C["a"]} {
+			var list []string
+
+			require.NoError(t, Depolorize(&list, element))
+			require.Nil(t, list)
+		}
+
+		// The wire of a nil Any is the same, so the bytes make a round trip
+		encoded, err := Polorize(object)
+		require.NoError(t, err)
+		require.Equal(t, wire, encoded)
+
+		encoded, err = Polorize(Object{nil, []Any{nil}, map[string]Any{"a": nil}})
+		require.NoError(t, err)
+		require.Equal(t, wire, encoded)
+	})
+
+	t.Run("a Raw is never nil", func(t *testing.T) {
+		// A Raw target accepts only a Raw element. 00 is a Null element, so it is an error,
+		// as 06 41 (a Word) is. Thus, each Raw has one wire
+		raw := Raw{3, 5}
+
+		err := Depolorize(&raw, []byte{0})
+		require.ErrorIs(t, err, ErrNullValue)
+		require.ErrorAs(t, err, new(IncompatibleWireError))
+		require.Equal(t, Raw{3, 5}, raw)
+
+		require.EqualError(t, Depolorize(&raw, []byte{6, 0x41}),
+			"incompatible wire: unexpected wiretype 'word'. expected one of: {raw}")
+
+		// 05 00 is a Raw element that holds a Null. It gives Raw{0}, which decodes later
+		require.NoError(t, Depolorize(&raw, []byte{5, 0}))
+		require.Equal(t, Raw{0}, raw)
+
+		pointer := new(uint64)
+
+		require.NoError(t, Depolorize(&pointer, raw))
+		require.Nil(t, pointer)
+
+		// The encoder writes a nil Raw as the same element, so a Raw that the decoder
+		// reads from the wire of a nil Raw decodes later too
+		wire, err := Polorize(struct{ X Raw }{})
+		require.NoError(t, err)
+
+		var object struct{ X Raw }
+
+		require.NoError(t, Depolorize(&object, wire))
+		require.Equal(t, Raw{0}, object.X)
+		require.NoError(t, Depolorize(&pointer, object.X))
+	})
+}
+
+// docInterface is a DocumentStruct with a field of an interface type that has a Polorize method
+type docInterface struct{ X Polorizable }
+
+func (docInterface) PoloDocument() {}
+
+// docConcrete is a DocumentStruct with the concrete type of the values that the tests give to docInterface
+type docConcrete struct{ X *customNullable }
+
+func (docConcrete) PoloDocument() {}
+
+// docPlainInterface is a DocumentStruct with a field of an interface type without a Polorize method
+type docPlainInterface struct{ V any }
+
+func (docPlainInterface) PoloDocument() {}
+
+// TestDocumentStructInterface checks that a field of an interface type has the same result in a document
+// struct as in a struct that is a pack: the encoder uses the type of the field, not the value in it.
+func TestDocumentStructInterface(t *testing.T) {
+	const unsupported = "incompatible value error: unsupported type: interface {} [interface]"
+
+	tests := []struct {
+		name     string
+		value    Polorizable
+		concrete docConcrete
+		wire     string
+	}{
+		{"nil", nil, docConcrete{}, "0d2f06155800"},
+		{"nil pointer", (*customNullable)(nil), docConcrete{}, "0d2f06155800"},
+		{"pointer", &customNullable{A: 7}, docConcrete{&customNullable{A: 7}}, "0d2f0615580307"},
+		{"value", customNullable{A: 7}, docConcrete{&customNullable{A: 7}}, "0d2f0615580307"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			wire, err := Polorize(docInterface{test.value})
+			require.NoError(t, err)
+			require.Equal(t, hexWire(t, test.wire), wire)
+
+			// The same wire as the concrete type, and it decodes into the concrete type
+			requireRoundtrip(t, wire, test.concrete)
+
+			// PolorizeDocument gives the same bytes
+			document, err := PolorizeDocument(docInterface{test.value})
+			require.NoError(t, err)
+			require.Equal(t, wire, document.Bytes())
+
+			// The decoder does not know which concrete type to create
+			require.ErrorContains(t, Depolorize(new(docInterface), wire), "unsupported type: polo.Polorizable [interface]")
+		})
+	}
+
+	t.Run("interface without a Polorize method", func(t *testing.T) {
+		// The decoder rejects an interface target, so Polorize does not write the value in the interface.
+		// The error is the same as for a struct that is a pack
+		_, err := Polorize(struct{ V any }{5})
+		require.EqualError(t, err, unsupported)
+
+		for _, value := range []any{5, "a", nil, &customNullable{A: 3}} {
+			_, err = Polorize(docPlainInterface{value})
+			require.ErrorContains(t, err, unsupported)
+			require.ErrorContains(t, err, "key 'V'")
+		}
+	})
+
+	t.Run("structs for PolorizeDocument", func(t *testing.T) {
+		// PolorizeDocument converts values into a Document, so a field of an interface type without
+		// a Polorize method has the value that it holds, as a value of a map[string]any has
+		tests := []struct {
+			value any
+			raw   Raw
+		}{
+			{5, Raw{3, 5}},
+			{"a", Raw{6, 'a'}},
+			{&customNullable{A: 3}, Raw{3, 3}},
+			{[]string{"a"}, Raw{14, 31, 6, 'a'}},
+		}
+
+		for _, test := range tests {
+			for _, object := range []any{struct{ V any }{test.value}, docPlainInterface{test.value}} {
+				document, err := PolorizeDocument(object)
+				require.NoError(t, err)
+				require.Equal(t, Document{"V": test.raw}, document)
+
+				// The same Document as for a map with the same value
+				mapped, err := PolorizeDocument(map[string]any{"V": test.value})
+				require.NoError(t, err)
+				require.Equal(t, mapped, document)
+			}
+		}
+
+		// The value is read from the Document with a concrete type
+		document, err := PolorizeDocument(docPlainInterface{5})
+		require.NoError(t, err)
+
+		var number uint64
+
+		require.NoError(t, document.Get("V", &number))
+		require.Equal(t, uint64(5), number)
+
+		// The bytes of the Document do not decode into the struct, because its field is an interface
+		require.ErrorContains(t, Depolorize(new(docPlainInterface), document.Bytes()), unsupported)
+
+		// An interface that holds no value has no type to encode, as in a map[string]any
+		for _, object := range []any{struct{ V any }{}, docPlainInterface{}} {
+			_, err = PolorizeDocument(object)
+			require.ErrorContains(t, err, "cannot encode untyped nil")
+			require.ErrorContains(t, err, "key 'V'")
+		}
+
+		// The values inside a field are not converted: a struct in a field is encoded by Polorize
+		_, err = PolorizeDocument(struct{ In struct{ V any } }{})
+		require.ErrorContains(t, err, unsupported)
+	})
+
+	t.Run("maps for PolorizeDocument", func(t *testing.T) {
+		// A map[string]any is a list of values for a Document: each value has the type that it holds
+		document, err := PolorizeDocument(map[string]any{"a": 5, "b": "x", "c": &customNullable{A: 3}})
+		require.NoError(t, err)
+		require.Equal(t, Document{"a": Raw{3, 5}, "b": Raw{6, 'x'}, "c": Raw{3, 3}}, document)
+
+		_, err = PolorizeDocument(map[string]any{"a": nil})
+		require.ErrorContains(t, err, "cannot encode untyped nil")
+
+		// A nil interface with a Polorize method is a Null, as in a pack
+		document, err = PolorizeDocument(map[string]Polorizable{"a": nil, "b": customNullable{A: 3}})
+		require.NoError(t, err)
+		require.Equal(t, Document{"a": Raw{0}, "b": Raw{3, 3}}, document)
+	})
+}
+
 func TestPolorizableInterface(t *testing.T) {
 	type Concrete struct{ X *customNullable }
 
@@ -757,7 +1022,11 @@ func TestCanonical_Rejected(t *testing.T) {
 		{"top-level offset (any)", hexWire(t, "7305"), new(Any), "malformed tag: non-zero offset in top-level tag"},
 		{
 			"top-level offset (document value)", Document{"A": Raw{0x13, 5}}.Bytes(), new(canonicalDoc),
-			"malformed tag: non-zero offset in top-level tag",
+			"incompatible wire: struct field [polo.canonicalDoc.A <uint64>]: malformed tag: non-zero offset in top-level tag",
+		},
+		{
+			"empty document value", Document{"A": Raw{}}.Bytes(), new(canonicalDoc),
+			"incompatible wire: struct field [polo.canonicalDoc.A <uint64>]: malformed tag: varint terminated prematurely",
 		},
 		// C3: minimal integers
 		{"leading zero (uint64)", hexWire(t, "030005"), new(uint64), "incompatible wire: leading zero byte in integer"},
@@ -981,7 +1250,8 @@ func TestCanonical_Accepted(t *testing.T) {
 
 	// An Any holds any element as is (only its tag must be canonical)
 	requireRoundtrip(t, hexWire(t, "0e2f13230005"), Any(hexWire(t, "0e2f13230005")))
-	requireRoundtrip(t, hexWire(t, "00"), Any(nil))
+	requireRoundtrip(t, hexWire(t, "00"), Any{0})
+	requireRoundtrip(t, hexWire(t, "0e1f00"), []Any{{0}})
 
 	// Map keys in the order of the encoder
 	wire, err := Polorize(map[int16]string{-300: "a", -1: "b", 0: "c", 1: "d", 300: "e"})
@@ -1212,6 +1482,104 @@ func TestErrors(t *testing.T) {
 	require.False(t, errors.As(err, &valueErr))
 }
 
+// TestErrors_WireTypeList checks the list of wire types in the error for an element of another wire type.
+// The list shows the wire types that the target accepts, so it has a null only if the target accepts a Null.
+func TestErrors_WireTypeList(t *testing.T) {
+	// check decodes an element of another wire type and a Null with the given function
+	check := func(t *testing.T, boolean bool, decode func(wire []byte) error) {
+		t.Helper()
+
+		// False is not an element of the target. For a boolean, an integer is not
+		wire := []byte{1}
+		if boolean {
+			wire = []byte{3, 5}
+		}
+
+		err := decode(wire)
+		require.ErrorContains(t, err, "unexpected wiretype")
+		require.ErrorAs(t, err, new(IncompatibleWireError))
+
+		acceptsNull := decode([]byte{0}) == nil
+		require.Equal(t, acceptsNull, strings.Contains(err.Error(), "{null"), err.Error())
+	}
+
+	for _, target := range canonicalTargets {
+		// An Any accepts all elements. The error for a pointer is the error of its element type
+		if target == anyType || target.Kind() == reflect.Pointer {
+			continue
+		}
+
+		t.Run(target.String(), func(t *testing.T) {
+			check(t, target.Kind() == reflect.Bool, func(wire []byte) error {
+				return Depolorize(reflect.New(target).Interface(), wire)
+			})
+		})
+	}
+
+	methods := map[string]func(*Depolorizer) error{
+		"Null":     func(d *Depolorizer) error { return d.DepolorizeNull() },
+		"Bool":     func(d *Depolorizer) error { return second(d.DepolorizeBool()) },
+		"String":   func(d *Depolorizer) error { return second(d.DepolorizeString()) },
+		"Uint64":   func(d *Depolorizer) error { return second(d.DepolorizeUint64()) },
+		"Int64":    func(d *Depolorizer) error { return second(d.DepolorizeInt64()) },
+		"Float32":  func(d *Depolorizer) error { return second(d.DepolorizeFloat32()) },
+		"Float64":  func(d *Depolorizer) error { return second(d.DepolorizeFloat64()) },
+		"Bytes":    func(d *Depolorizer) error { return second(d.DepolorizeBytes()) },
+		"Bytes32":  func(d *Depolorizer) error { return second(d.DepolorizeBytes32()) },
+		"BigInt":   func(d *Depolorizer) error { return second(d.DepolorizeBigInt()) },
+		"Document": func(d *Depolorizer) error { return second(d.DepolorizeDocument()) },
+		"Raw":      func(d *Depolorizer) error { return second(d.DepolorizeRaw()) },
+		"Packed":   func(d *Depolorizer) error { return second(d.DepolorizePacked()) },
+	}
+
+	for name, method := range methods {
+		t.Run("Depolorize"+name, func(t *testing.T) {
+			check(t, name == "Bool", func(wire []byte) error {
+				depolorizer, err := NewDepolorizer(wire)
+				require.NoError(t, err)
+
+				return method(depolorizer)
+			})
+		})
+	}
+}
+
+// second returns the error of a call that returns a value and an error
+func second[T any](_ T, err error) error {
+	return err
+}
+
+// TestErrors_WireTypeBeforeLength checks that an element of another wire type gives the wire type error
+// for an integer target, also if its data is longer than the integer.
+func TestErrors_WireTypeBeforeLength(t *testing.T) {
+	word := hexWire(t, "06010203040506070809")
+	float := hexWire(t, "07010203040506070809")
+
+	for _, target := range []any{new(uint8), new(uint16), new(uint32), new(uint64), new(uint)} {
+		require.EqualError(t, Depolorize(target, word),
+			"incompatible wire: unexpected wiretype 'word'. expected one of: {posint}")
+		require.EqualError(t, Depolorize(target, float),
+			"incompatible wire: unexpected wiretype 'float'. expected one of: {posint}")
+	}
+
+	for _, target := range []any{new(int8), new(int16), new(int32), new(int64), new(int)} {
+		require.EqualError(t, Depolorize(target, word),
+			"incompatible wire: unexpected wiretype 'word'. expected one of: {posint, negint}")
+	}
+
+	// The example of the review, and a negative integer for an unsigned target
+	require.EqualError(t, Depolorize(new(uint8), []byte{6, 1, 2, 3}),
+		"incompatible wire: unexpected wiretype 'word'. expected one of: {posint}")
+	require.EqualError(t, Depolorize(new(uint8), []byte{4, 1, 2, 3}),
+		"incompatible wire: unexpected wiretype 'negint'. expected one of: {posint}")
+
+	// An integer with data that is too long still gives the length error
+	require.EqualError(t, Depolorize(new(uint8), []byte{3, 1, 2, 3}),
+		"incompatible value error: excess data for 8-bit integer")
+	require.EqualError(t, Depolorize(new(int8), []byte{4, 1, 2, 3}),
+		"incompatible value error: excess data for 8-bit integer")
+}
+
 type (
 	canonicalName  string
 	canonicalBytes []byte
@@ -1264,7 +1632,8 @@ var canonicalTargets = []reflect.Type{
 	reflect.TypeFor[uint](), reflect.TypeFor[int8](), reflect.TypeFor[int16](), reflect.TypeFor[int32](),
 	reflect.TypeFor[int64](), reflect.TypeFor[int](), reflect.TypeFor[float32](), reflect.TypeFor[float64](),
 	reflect.TypeFor[big.Int](), reflect.TypeFor[*big.Int](), reflect.TypeFor[[]byte](), reflect.TypeFor[canonicalBytes](),
-	reflect.TypeFor[[32]byte](), reflect.TypeFor[[0]byte](), reflect.TypeFor[Any](), reflect.TypeFor[Document](),
+	reflect.TypeFor[[32]byte](), reflect.TypeFor[[0]byte](), reflect.TypeFor[Any](), reflect.TypeFor[Raw](),
+	reflect.TypeFor[*Raw](), reflect.TypeFor[[]Raw](), reflect.TypeFor[Document](),
 	reflect.TypeFor[[]uint64](), reflect.TypeFor[[]string](), reflect.TypeFor[[2]int16](), reflect.TypeFor[[][]byte](),
 	reflect.TypeFor[map[string]uint64](), reflect.TypeFor[map[int16]string](), reflect.TypeFor[map[[2]byte]bool](),
 	reflect.TypeFor[map[float32]uint8](), reflect.TypeFor[map[bool]bool](), reflect.TypeFor[*uint64](),
@@ -1429,10 +1798,14 @@ func TestCanonical_TypeForms(t *testing.T) {
 
 	type Name string
 
+	// The list in an error shows the wire types that the target accepts.
+	// It has a null only for a target that can be nil (bytes and maps)
 	const (
-		wantWord = "incompatible wire: unexpected wiretype 'pack'. expected one of: {null, word}"
-		noDoc    = "incompatible wire: unexpected wiretype 'document'. expected one of: {null, pack}"
-		wantDoc  = "incompatible wire: unexpected wiretype 'pack'. expected one of: {null, document}"
+		wantWord  = "incompatible wire: unexpected wiretype 'pack'. expected one of: {null, word}"
+		arrayWord = "incompatible wire: unexpected wiretype 'pack'. expected one of: {word}"
+		noDoc     = "incompatible wire: unexpected wiretype 'document'. expected one of: {pack}"
+		mapNoDoc  = "incompatible wire: unexpected wiretype 'document'. expected one of: {null, pack}"
+		wantDoc   = "incompatible wire: unexpected wiretype 'pack'. expected one of: {document}"
 	)
 
 	packedBytes := hexWire(t, "0e2f03130102")
@@ -1450,8 +1823,8 @@ func TestCanonical_TypeForms(t *testing.T) {
 		{"bytes", []byte{1, 2}, hexWire(t, "060102"), packedBytes, wantWord},
 		{"empty bytes", []byte{}, hexWire(t, "06"), hexWire(t, "0e0f"), wantWord},
 		{"named bytes", canonicalBytes{1, 2}, hexWire(t, "060102"), packedBytes, wantWord},
-		{"byte array", [2]byte{1, 2}, hexWire(t, "060102"), packedBytes, wantWord},
-		{"named byte array", Hash{1, 2}, hexWire(t, "060102"), packedBytes, wantWord},
+		{"byte array", [2]byte{1, 2}, hexWire(t, "060102"), packedBytes, arrayWord},
+		{"named byte array", Hash{1, 2}, hexWire(t, "060102"), packedBytes, arrayWord},
 		{"struct", Pair{5, "A"}, pairPack, pairDoc, noDoc},
 		{"empty struct", struct{}{}, hexWire(t, "0e0f"), hexWire(t, "0d0f"), noDoc},
 		{"document struct", docPair{5, "A"}, pairDoc, pairPack, wantDoc},
@@ -1460,14 +1833,14 @@ func TestCanonical_TypeForms(t *testing.T) {
 		{
 			"string map",
 			map[string]uint64{"a": 1},
-			hexWire(t, "0e2f06136101"), Document{"a": Raw{3, 1}}.Bytes(), noDoc,
+			hexWire(t, "0e2f06136101"), Document{"a": Raw{3, 1}}.Bytes(), mapNoDoc,
 		},
 		{
 			"named string map",
 			map[Name]uint64{"a": 1},
-			hexWire(t, "0e2f06136101"), Document{"a": Raw{3, 1}}.Bytes(), noDoc,
+			hexWire(t, "0e2f06136101"), Document{"a": Raw{3, 1}}.Bytes(), mapNoDoc,
 		},
-		{"empty string map", map[string]uint64{}, hexWire(t, "0e0f"), hexWire(t, "0d0f"), noDoc},
+		{"empty string map", map[string]uint64{}, hexWire(t, "0e0f"), hexWire(t, "0d0f"), mapNoDoc},
 	}
 
 	for _, test := range tests {
@@ -1503,10 +1876,10 @@ func TestCanonical_TypeForms(t *testing.T) {
 
 		for _, test := range []struct {
 			wire []byte
-			err  string
+			err  bool
 		}{
-			{words, ""},
-			{packs, wantWord},
+			{words, false},
+			{packs, true},
 		} {
 			for _, array := range []bool{false, true} {
 				depolorizer, err := NewDepolorizer(test.wire)
@@ -1526,8 +1899,14 @@ func TestCanonical_TypeForms(t *testing.T) {
 					decoded, err = depolorizer.DepolorizeBytes()
 				}
 
-				if test.err != "" {
-					require.EqualError(t, err, test.err)
+				if test.err {
+					// DepolorizeBytes accepts a Null, and DepolorizeBytes32 does not
+					want := wantWord
+					if array {
+						want = arrayWord
+					}
+
+					require.EqualError(t, err, want)
 
 					continue
 				}
@@ -1730,7 +2109,7 @@ func TestCanonical_DocStructKeys(t *testing.T) {
 		},
 		{
 			"pack", hexWire(t, "0e2f030000"), new(keysObject),
-			"incompatible wire: unexpected wiretype 'pack'. expected one of: {null, document}",
+			"incompatible wire: unexpected wiretype 'pack'. expected one of: {document}",
 		},
 	}
 
@@ -1775,6 +2154,8 @@ func TestCanonical_CustomDepolorize(t *testing.T) {
 	const (
 		unreadElement = "incompatible wire: the Depolorize method of polo.scriptedDecoder did not read the element"
 		unreadPack    = "incompatible wire: the Depolorize method of polo.scriptedDecoder did not read all elements of a pack"
+		ignoredError  = "incompatible wire: the Depolorize method of polo.scriptedDecoder returned no error " +
+			"for an element that did not decode"
 	)
 
 	// readNothing reads nothing
@@ -1833,8 +2214,54 @@ func TestCanonical_CustomDepolorize(t *testing.T) {
 		}
 	}
 
+	// readUntilError unpacks the element and reads integers from the pack until a read gives an error.
+	// It does not return that error
+	readUntilError := func(depolorizer *Depolorizer) error {
+		pack, err := depolorizer.DepolorizePacked()
+		if err != nil {
+			return err
+		}
+
+		for {
+			if _, err = pack.DepolorizeUint64(); err != nil {
+				return nil // the method ignores the error
+			}
+		}
+	}
+
+	// readIgnoringErrors unpacks the element and reads all the elements of the pack with the given
+	// function. It ignores the errors of the function
+	readIgnoringErrors := func(read func(*Depolorizer) error) func(*Depolorizer) error {
+		return func(depolorizer *Depolorizer) error {
+			pack, err := depolorizer.DepolorizePacked()
+			if err != nil {
+				return err
+			}
+
+			for !pack.Done() {
+				_ = read(pack)
+			}
+
+			return nil
+		}
+	}
+
+	readUint := func(depolorizer *Depolorizer) error {
+		_, err := depolorizer.DepolorizeUint64()
+
+		return err
+	}
+
+	readAny := func(depolorizer *Depolorizer) error {
+		_, err := depolorizer.DepolorizeAny()
+
+		return err
+	}
+
 	list := hexWire(t, "0e3f031323010203")                    // [1, 2, 3]
 	lists := hexWire(t, "0e2f0e5e"+"2f03130102"+"2f03130304") // [[1, 2], [3, 4]]
+	wordLast := hexWire(t, "0e2f030605ff")                    // [0, a Word]: the wire of the review
+	wordFirst := hexWire(t, "0e2f0613ff05")                   // [a Word, 5]
 	failure := errors.New("failure")
 
 	tests := []struct {
@@ -1917,6 +2344,75 @@ func TestCanonical_CustomDepolorize(t *testing.T) {
 			return outer.Depolorize(&second)
 		}, ""},
 
+		// An element that did not decode is not read, also if the method ignores the error
+		{"pack, error of the last element is ignored", wordLast, readUntilError, ignoredError},
+		{"pack, error of the first element is ignored", wordFirst, readUntilError, ignoredError},
+		{"pack, error of an element is ignored and the rest is read", wordFirst, readIgnoringErrors(readUint), ignoredError},
+		{"pack, error of a reflective decode is ignored", wordLast, readIgnoringErrors(func(pack *Depolorizer) error {
+			return pack.Depolorize(new(uint64))
+		}), ignoredError},
+		{"element, error is ignored", hexWire(t, "0661"), func(depolorizer *Depolorizer) error {
+			_, _ = depolorizer.DepolorizeUint64()
+
+			return nil
+		}, ignoredError},
+		{"element, error of a reflective decode is ignored", hexWire(t, "0661"), func(depolorizer *Depolorizer) error {
+			_ = depolorizer.Depolorize(new(uint64))
+
+			return nil
+		}, ignoredError},
+		{"element is not a pack, error is ignored", hexWire(t, "0305"), func(depolorizer *Depolorizer) error {
+			_, _ = depolorizer.DepolorizePacked()
+
+			return nil
+		}, ignoredError},
+		{"element is not a null, error is ignored", hexWire(t, "0305"), func(depolorizer *Depolorizer) error {
+			_ = depolorizer.DepolorizeNull()
+
+			return nil
+		}, ignoredError},
+		{"nested custom decoder, error is ignored", hexWire(t, "0e1f0661"), readIgnoringErrors(
+			func(pack *Depolorizer) error { return pack.Depolorize(new(customNullable)) },
+		), ignoredError},
+		{"null with data in a pack, error is ignored", hexWire(t, "0e2f0013ff05"), readIgnoringErrors(readAny), ignoredError},
+		{
+			"tag that is not minimal in a pack, error is ignored",
+			hexWire(t, "0e3f03830005"), readIgnoringErrors(readAny), ignoredError,
+		},
+
+		// An error that does not consume an element is not such a failure
+		{"pack, read until the end error", list, readUntilError, ""},
+		{"pack, reflective read until the end error", list, func(depolorizer *Depolorizer) error {
+			pack, err := depolorizer.DepolorizePacked()
+			if err != nil {
+				return err
+			}
+
+			for pack.Depolorize(new(uint64)) == nil { // the loop reads until the end error
+			}
+
+			return nil
+		}, ""},
+		{"element, read again after it is read", hexWire(t, "0305"), func(depolorizer *Depolorizer) error {
+			if _, err := depolorizer.DepolorizeUint64(); err != nil {
+				return err
+			}
+
+			_, _ = depolorizer.DepolorizeUint64()
+
+			return nil
+		}, ""},
+		{"element, target that is not supported and then read", hexWire(t, "0305"), func(depolorizer *Depolorizer) error {
+			// The decode into an interface gives an error before it consumes the element
+			if err := depolorizer.Depolorize(new(any)); err == nil {
+				return failure
+			}
+
+			_, err := depolorizer.DepolorizeUint64()
+
+			return err
+		}, ""},
+
 		// The error of the method has priority
 		{"the method returns an error", list, func(depolorizer *Depolorizer) error {
 			if _, err := depolorizer.DepolorizePacked(); err != nil {
@@ -1987,6 +2483,16 @@ func TestCanonical_CustomDepolorize(t *testing.T) {
 		require.EqualError(t, Depolorize(new(scriptedDecoder), list), unreadPack)
 		require.EqualError(t, Depolorize(new(struct{ A uint64 }), list),
 			"incompatible wire: excess elements for struct struct { A uint64 }")
+	})
+
+	t.Run("ignored error of the review", func(t *testing.T) {
+		// The second element is a Word. The method stops at the error of that element and returns nil.
+		// A list of integers rejects the same wire
+		scriptedDecode = readUntilError
+
+		require.EqualError(t, Depolorize(new(scriptedDecoder), wordLast), ignoredError)
+		require.EqualError(t, Depolorize(new([]uint64), wordLast),
+			"incompatible wire: unexpected wiretype 'word'. expected one of: {posint}")
 	})
 
 	t.Run("a direct call is not checked", func(t *testing.T) {

@@ -21,7 +21,14 @@ exceptions listed under "Behaviour changes for data go-polo wrote".
 - `Depolorizer.IsNull` returns false for the reserved wire types 8 to 12, as documented. It used to return true, so a custom `Depolorize` method that checks `IsNull` could accept a reserved wire type as a Null. `WireType.IsNull` does not change.
 - A nil interface whose type has a `Polorize` method, or a nil pointer in such an interface, encodes as a Null.
   It used to panic. The wire is the same as for a field of the concrete type. Interfaces are still not a
-  target for the decoder.
+  target for the decoder. A field of a struct in a document has the same result: such a nil interface is
+  a Null there too (it used to be the error "cannot encode untyped nil").
+- An integer target gives the wire type error for an element of another wire type, also if the data of the
+  element is longer than the integer. `06 01 02 03` into a `uint8` used to give "excess data for 8-bit integer".
+- The error for an element of another wire type lists the wire types that the target accepts. The list has
+  `null` only if the target accepts a Null: it is no longer in the list for booleans, integers, floats, strings,
+  arrays, structs and `big.Int` values, and it is now in the list of `DepolorizePacked` and `DepolorizeRaw`.
+- The error for a document value of a `DocumentStruct` with a malformed tag gives the struct and the field.
 
 ### Added
 
@@ -72,14 +79,22 @@ These wires used to decode and are now errors:
 - a document for a struct that is not a `DocumentStruct`, a pack for a `DocumentStruct`, and a document for a map
 - an element with a reserved wire type (8 to 12) or a Load (15) into an `Any`
 
-Null now decodes to nil for `Any` (it used to give `Any{0}`) and for `Raw`, `DepolorizeRaw` and
-`DepolorizePacked` (they used to return an error).
+Null now decodes to nil for `DepolorizePacked` (it used to return an error). Null still decodes to `Any{0}`
+for `Any`, and it is still an error for `Raw` and `DepolorizeRaw` (the error now matches `ErrNullValue`).
+Thus, an `Any` and a `Raw` from the decoder are never nil, and they can always be decoded later.
+
+`DepolorizeBytes32` returns an `IncompatibleWireError` for a Word that is not 32 bytes, as `Depolorize`
+into a `[32]byte` does. It used to return an `IncompatibleValueError` for a longer Word.
 
 ### Behaviour changes for data go-polo wrote
 
 - **Strings that aren't valid UTF-8** used to encode and decode. Now `Polorize` returns an error for them,
   and data written with an earlier version doesn't decode into a string. Decode such data into `[]byte`
   instead: the wire is the same.
+- **A nil `Raw`** is written as `05 00` (a Raw element that holds a Null) by `Polorize`, as `PolorizeRaw` and
+  a `Document` value already were. `Polorize` used to write it as a Null (`00`), which did not decode back
+  into a `Raw`. Thus, the bytes of a value with a nil `Raw` (for example, in a struct field) change, and
+  the new bytes decode to `Raw{0}`. A `Raw` always holds a wire: use a `*Raw` for a `Raw` that is optional.
 - **A Null into a value that cannot be nil** is an error. go-polo doesn't write a Null for such a value,
   but hand-written code can (`PolorizeNull`, an empty custom `Polorize`, or a placeholder `[]byte{0}`).
 - **A pointer to a type with a custom codec** decodes a Null as nil. It used to call the custom `Depolorize`,
@@ -100,7 +115,13 @@ Null now decodes to nil for `Any` (it used to give `Any{0}`) and for `Raw`, `Dep
 - **A custom `Depolorize` method must read all the data of its element.** The decoder returns an error if the
   method returns without an error and leaves the element unread, or does not read all the elements of a pack
   that it unpacked with `DepolorizePacked`. A method can leave a Null unread. Data that a method skipped
-  used to be accepted with any content.
+  used to be accepted with any content. An element that did not decode is not read: the decoder also returns
+  an error if the method returns without an error after a decode of an element gave an error.
+- **A field of an interface type without a `Polorize` method (for example, `any`) is an error in `Polorize`
+  of a `DocumentStruct`**, as it is in a struct that is a pack. With `DocStructs`, the encoder used to write
+  the value in the interface, and the decoder rejected that document for the struct. `PolorizeDocument` does
+  not change: it still encodes the value that such a field or a map value (for example, in a `map[string]any`)
+  holds, and `Document.Get` reads it with a concrete type.
 - **A custom `Polorize` method that writes a string or a `Document` key that is not valid UTF-8** makes
   `Polorize` return an error. `PolorizeString` and `PolorizeDocument` still write the value, and the
   `Polorizer` keeps the error (`Polorizer.Err`). The bytes of the `Polorizer` are the same as before.

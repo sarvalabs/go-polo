@@ -398,7 +398,7 @@ func TestDepolorize_NestedStructFieldError(t *testing.T) {
 		err = Depolorize(new(Outer), wire)
 		require.EqualError(t, err, "incompatible wire: struct field [polo.Outer.In <polo.Inner>]: "+
 			"incompatible wire: struct field [polo.Inner.A <int>]: "+
-			"incompatible wire: unexpected wiretype 'word'. expected one of: {null, posint, negint}")
+			"incompatible wire: unexpected wiretype 'word'. expected one of: {posint, negint}")
 
 		// The error is retrievable as an IncompatibleWireError
 		var wireErr IncompatibleWireError
@@ -415,7 +415,7 @@ func TestDepolorize_NestedStructFieldError(t *testing.T) {
 		prefix := "incompatible wire: struct field [polo.Node.Next <*polo.Node>]: "
 		assert.True(t, strings.HasPrefix(err.Error(), prefix))
 		assert.Equal(t, MaxDepth, strings.Count(err.Error(), prefix))
-		assert.True(t, strings.HasSuffix(err.Error(), "unexpected wiretype 'word'. expected one of: {null, pack}"))
+		assert.True(t, strings.HasSuffix(err.Error(), "unexpected wiretype 'word'. expected one of: {pack}"))
 	})
 }
 

@@ -42,6 +42,10 @@ func checkDepth(depth int) error {
 type Depolorizer struct {
 	done, packed bool
 
+	// failed is set if a tracked Depolorizer consumed an element that did not decode (see track).
+	// It is next to the other flags, so that it does not make the Depolorizer larger
+	failed bool
+
 	data readbuffer
 	pack *packbuffer
 
@@ -49,11 +53,14 @@ type Depolorizer struct {
 	depth int
 
 	// track is set for the Depolorizer that a custom Depolorize method receives and for each pack that
-	// is unpacked from it (DepolorizePacked). It points to the open counter of the first one, so that
-	// the decoder can check that the method read all the elements. It is nil for all other Depolorizers.
-	track *int
+	// is unpacked from it (DepolorizePacked). It points to the first one, which holds the state (open,
+	// reads and failed) for the check that the method read all the elements (see checkRead).
+	// It is nil for all other Depolorizers.
+	track *Depolorizer
 	// open is the number of tracked packs that are not read to the end
 	open int
+	// reads is the number of elements that the tracked Depolorizers consumed
+	reads int
 }
 
 // NewDepolorizer returns a new Depolorizer for some given bytes.
@@ -161,7 +168,8 @@ func (depolorizer *Depolorizer) peek() (WireType, bool) {
 //
 // The decoded value overwrites the object. A WireNull sets an object that can be nil
 // (pointer, slice, map) to nil, and is an error (ErrNullValue) for any other object.
-// The only exception is an object with a custom Depolorize method, which decides for itself.
+// The exceptions are an Any, which is set to Any{0} (the Null element), and an object
+// with a custom Depolorize method, which decides for itself.
 func (depolorizer *Depolorizer) Depolorize(object any) error {
 	// Reflect the object value
 	value := reflect.ValueOf(object)
@@ -174,9 +182,18 @@ func (depolorizer *Depolorizer) Depolorize(object any) error {
 		return ErrObjectNotSettable
 	}
 
+	// The number of elements that are consumed before the decode (inside a custom Depolorize method)
+	reads := depolorizer.consumed()
+
 	// Depolorize the next element to the type of the object
 	result, err := depolorizer.depolorizeValue(value.Type().Elem())
 	if err != nil {
+		// Keep the fact that an element is consumed and did not decode (see checkRead).
+		// The error of a Depolorizer without elements does not consume an element
+		if depolorizer.consumed() != reads {
+			depolorizer.track.failed = true
+		}
+
 		return err
 	}
 
@@ -197,7 +214,7 @@ func (depolorizer *Depolorizer) DepolorizeNull() error {
 
 	// Error if not WireNull
 	if data.wire != WireNull {
-		return IncompatibleWireType(data.wire, WireNull)
+		return depolorizer.fail(IncompatibleWireType(data.wire, WireNull))
 	}
 
 	return nil
@@ -215,7 +232,9 @@ func (depolorizer *Depolorizer) DepolorizeBytes() ([]byte, error) {
 		return nil, err
 	}
 
-	return data.decodeBytes()
+	value, err := data.decodeBytes()
+
+	return value, depolorizer.fail(err)
 }
 
 // DepolorizeBytes32 attempts to decode a 32-byte value from the Depolorizer, consuming one wire element.
@@ -228,7 +247,9 @@ func (depolorizer *Depolorizer) DepolorizeBytes32() ([32]byte, error) {
 		return [32]byte{}, err
 	}
 
-	return data.decodeBytes32()
+	value, err := data.decodeBytes32()
+
+	return value, depolorizer.fail(err)
 }
 
 // DepolorizeString attempts to decode a string value from the Depolorizer, consuming one wire element.
@@ -244,7 +265,9 @@ func (depolorizer *Depolorizer) DepolorizeString() (string, error) {
 		return "", err
 	}
 
-	return data.decodeString()
+	value, err := data.decodeString()
+
+	return value, depolorizer.fail(err)
 }
 
 // DepolorizeBool attempts to decode a bool value from the Depolorizer, consuming one wire element.
@@ -257,7 +280,9 @@ func (depolorizer *Depolorizer) DepolorizeBool() (bool, error) {
 		return false, err
 	}
 
-	return data.decodeBool()
+	value, err := data.decodeBool()
+
+	return value, depolorizer.fail(err)
 }
 
 // DepolorizeUint attempts to decode an unsigned integer value from the Depolorizer, consuming one wire element.
@@ -349,7 +374,9 @@ func (depolorizer *Depolorizer) DepolorizeFloat32() (float32, error) {
 		return 0, err
 	}
 
-	return data.decodeFloat32()
+	value, err := data.decodeFloat32()
+
+	return value, depolorizer.fail(err)
 }
 
 // DepolorizeFloat64 attempts to decode a double point precision float from the Depolorizer, consuming one wire element.
@@ -363,7 +390,9 @@ func (depolorizer *Depolorizer) DepolorizeFloat64() (float64, error) {
 		return 0, err
 	}
 
-	return data.decodeFloat64()
+	value, err := data.decodeFloat64()
+
+	return value, depolorizer.fail(err)
 }
 
 // DepolorizeBigInt attempts to decode a big.Int from the Depolorizer, consuming one wire element.
@@ -376,7 +405,9 @@ func (depolorizer *Depolorizer) DepolorizeBigInt() (*big.Int, error) {
 		return nil, err
 	}
 
-	return data.decodeBigInt()
+	value, err := data.decodeBigInt()
+
+	return value, depolorizer.fail(err)
 }
 
 // DepolorizeDocument attempts to decode a Document from the Depolorizer, consuming one wire element.
@@ -389,11 +420,14 @@ func (depolorizer *Depolorizer) DepolorizeDocument() (Document, error) {
 		return nil, err
 	}
 
-	return data.decodeDocument(depolorizer.depth + 1)
+	value, err := data.decodeDocument(depolorizer.depth + 1)
+
+	return value, depolorizer.fail(err)
 }
 
 // DepolorizeAny attempts to decode an Any from the Depolorizer, consuming one wire element.
-// Returns a nil Any if the element is a WireNull.
+// Returns Any{0} if the element is a WireNull: the Any holds the Null element, so it is never nil
+// and it can always be decoded later.
 // Returns an error if there are no elements left, or if the element has a reserved wire type or
 // is a WireLoad, because no target type can decode such an element. All other wire types succeed.
 //
@@ -407,15 +441,17 @@ func (depolorizer *Depolorizer) DepolorizeAny() (Any, error) {
 
 	// The element must be one that an Any can hold
 	if err = data.checkAny(); err != nil {
-		return nil, err
+		return nil, depolorizer.fail(err)
 	}
 
 	return data.asAny(), nil
 }
 
 // DepolorizeRaw attempts to decode a Raw from the Depolorizer, consuming one wire element.
-// Returns a nil Raw if the element is a WireNull.
+// The Raw is the data of the WireRaw element: the wire that the element holds. A WireRaw that holds
+// a Null (05 00) gives Raw{0}. The Raw is never nil, so it can always be decoded later.
 // Returns an error if there are no elements left or if the element is not WireRaw.
+// Returns an error that matches ErrNullValue if the element is a WireNull: a WireNull is not a WireRaw.
 func (depolorizer *Depolorizer) DepolorizeRaw() (Raw, error) {
 	// Read the next element
 	data, err := depolorizer.read()
@@ -423,12 +459,14 @@ func (depolorizer *Depolorizer) DepolorizeRaw() (Raw, error) {
 		return nil, err
 	}
 
-	// Nil Raw
+	// A Raw cannot be nil
 	if data.wire == WireNull {
-		return nil, nil
+		return nil, depolorizer.fail(nullValueError())
 	}
 
-	return data.asRaw()
+	value, err := data.asRaw()
+
+	return value, depolorizer.fail(err)
 }
 
 // DepolorizePacked attempts to decode another Depolorizer from the Depolorizer, consuming one wire element.
@@ -446,13 +484,13 @@ func (depolorizer *Depolorizer) DepolorizePacked() (*Depolorizer, error) {
 	case WirePack, WireDoc:
 		pack, err := newLoadDepolorizer(data, depolorizer.depth+1)
 		if err != nil {
-			return nil, err
+			return nil, depolorizer.fail(err)
 		}
 
 		// Inside a custom Depolorize method, count the pack until all its elements are read
 		if depolorizer.track != nil && !pack.Done() {
 			pack.track = depolorizer.track
-			*pack.track++
+			pack.track.open++
 		}
 
 		return pack, nil
@@ -462,7 +500,7 @@ func (depolorizer *Depolorizer) DepolorizePacked() (*Depolorizer, error) {
 		return nil, nil
 
 	default:
-		return nil, IncompatibleWireType(data.wire, WirePack, WireDoc)
+		return nil, depolorizer.fail(IncompatibleWireType(data.wire, WireNull, WirePack, WireDoc))
 	}
 }
 
@@ -474,7 +512,9 @@ func (depolorizer *Depolorizer) depolorizeUint(size int) (uint64, error) {
 		return 0, err
 	}
 
-	return data.decodeUint(size)
+	value, err := data.decodeUint(size)
+
+	return value, depolorizer.fail(err)
 }
 
 // depolorizeInt reads the next element and decodes it as a signed integer of the given size in bytes
@@ -485,7 +525,9 @@ func (depolorizer *Depolorizer) depolorizeInt(size int) (int64, error) {
 		return 0, err
 	}
 
-	return data.decodeInt(size)
+	value, err := data.decodeInt(size)
+
+	return value, depolorizer.fail(err)
 }
 
 // depolorizeInner attempts to decode another Depolorizer from the Depolorizer, consuming one wire element.
@@ -501,11 +543,32 @@ func (depolorizer *Depolorizer) depolorizeInner() (*Depolorizer, error) {
 		return nil, err
 	}
 
-	// Create a non-pack Depolorizer
+	// Create a non-pack Depolorizer that holds the state of the check
 	inner := &Depolorizer{data: data, depth: depolorizer.depth}
-	inner.track = &inner.open
+	inner.track = inner
 
 	return inner, nil
+}
+
+// consumed returns the number of elements that the tracked Depolorizers consumed inside a custom
+// Depolorize method (see checkRead). It is zero for a Depolorizer that is not tracked.
+func (depolorizer *Depolorizer) consumed() int {
+	if depolorizer == nil || depolorizer.track == nil {
+		return 0
+	}
+
+	return depolorizer.track.reads
+}
+
+// fail returns err. Inside a custom Depolorize method, it also keeps the fact that the Depolorizer consumed
+// an element that did not decode (see checkRead). The callers use it only for the error of an element
+// that is consumed, thus not for ErrInsufficientWire of a Depolorizer without elements.
+func (depolorizer *Depolorizer) fail(err error) error {
+	if err != nil && depolorizer.track != nil {
+		depolorizer.track.failed = true
+	}
+
+	return err
 }
 
 // checkRead returns an error if a custom Depolorize method did not read all the data of the element
@@ -514,7 +577,16 @@ func (depolorizer *Depolorizer) depolorizeInner() (*Depolorizer, error) {
 //   - the element. The only exception is a WireNull: it has no data, and a method
 //     that finds it with IsNull does not consume it.
 //   - all the elements of each pack that it unpacked with DepolorizePacked or Unpacked.
+//
+// An element that did not decode is not read: the method consumed it and got an error, so its data
+// has no checked content. A method that returns no error after such an element is also an error.
 func (depolorizer *Depolorizer) checkRead(target reflect.Type) error {
+	if depolorizer.failed {
+		return IncompatibleWireError{
+			msg: fmt.Sprintf("the Depolorize method of %v returned no error for an element that did not decode", target),
+		}
+	}
+
 	if !depolorizer.done && depolorizer.data.wire != WireNull {
 		return IncompatibleWireError{
 			msg: fmt.Sprintf("the Depolorize method of %v did not read the element", target),
@@ -684,7 +756,7 @@ func (depolorizer *Depolorizer) depolorizeArrayValue(target reflect.Type) (refle
 		return zeroVal, nullValueError()
 
 	default:
-		return zeroVal, IncompatibleWireType(data.wire, WireNull, WirePack)
+		return zeroVal, IncompatibleWireType(data.wire, WirePack)
 	}
 }
 
@@ -817,7 +889,7 @@ func (depolorizer *Depolorizer) depolorizeStructValue(target reflect.Type) (refl
 		return zeroVal, nullValueError()
 
 	default:
-		return zeroVal, IncompatibleWireType(data.wire, WireNull, form)
+		return zeroVal, IncompatibleWireType(data.wire, form)
 	}
 }
 
@@ -895,13 +967,13 @@ func (depolorizer *Depolorizer) depolorizeStructDoc(
 
 		found++
 
+		field := target.Field(docField.index)
+
 		// Create a new decoder for the field data (nested one level below the struct)
 		object, err := newDepolorizer(raw, depolorizer.depth+1)
 		if err != nil {
-			return zeroVal, err
+			return zeroVal, newStructFieldError(target, field, err)
 		}
-
-		field := target.Field(docField.index)
 
 		fieldVal, err := object.depolorizeValue(field.Type)
 		if err != nil {
@@ -930,16 +1002,22 @@ func (depolorizer *Depolorizer) depolorizeBigIntValue() (reflect.Value, error) {
 		return zeroVal, err
 	}
 
-	if data.wire == WireNull {
+	switch data.wire {
+	case WirePosInt, WireNegInt:
+		bigint, err := data.decodeBigInt()
+		if err != nil {
+			return zeroVal, err
+		}
+
+		return reflect.ValueOf(bigint).Elem(), nil
+
+	// A big.Int value cannot be nil
+	case WireNull:
 		return zeroVal, nullValueError()
-	}
 
-	bigint, err := data.decodeBigInt()
-	if err != nil {
-		return zeroVal, err
+	default:
+		return zeroVal, IncompatibleWireType(data.wire, WirePosInt, WireNegInt)
 	}
-
-	return reflect.ValueOf(bigint).Elem(), nil
 }
 
 // depolorizePointer decodes a value of type target (a pointer type) from the Depolorizer.
@@ -1133,25 +1211,30 @@ func (depolorizer *Depolorizer) read() (readbuffer, error) {
 		// Read from the packbuffer if in packed mode
 		next, err := depolorizer.pack.next()
 		if err != nil {
-			return readbuffer{}, err
+			return readbuffer{}, depolorizer.fail(err)
 		}
 
 		data = next
-
-		// A pack that a custom Depolorize method unpacked is read to the end.
-		// This point is reached only one time, because a pack that is done has no next element
-		if depolorizer.track != nil && depolorizer.pack.done() {
-			*depolorizer.track--
-		}
 	} else {
 		// Set the atomic read flag to done and use the data from the atomic buffer
 		depolorizer.done = true
 		data = depolorizer.data
 	}
 
+	// Inside a custom Depolorize method, count the element (see checkRead)
+	if depolorizer.track != nil {
+		depolorizer.track.reads++
+
+		// A pack that the method unpacked is read to the end.
+		// This point is reached only one time, because a pack that is done has no next element
+		if depolorizer.packed && depolorizer.pack.done() {
+			depolorizer.track.open--
+		}
+	}
+
 	// Null, False and True carry no data
 	if err := data.checkEmpty(); err != nil {
-		return readbuffer{}, err
+		return readbuffer{}, depolorizer.fail(err)
 	}
 
 	return data, nil

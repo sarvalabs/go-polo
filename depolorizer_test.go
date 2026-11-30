@@ -5,6 +5,7 @@ import (
 	"log"
 	"math/big"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -156,10 +157,10 @@ func TestDepolorizer_DepolorizeAny(t *testing.T) {
 	require.Equal(t, wire, Any{6, 98, 97, 114})
 	require.False(t, depolorizer.Done())
 
-	// A WireNull is a nil Any
+	// A WireNull is Any{0}: the Any holds the Null element
 	wire, err = depolorizer.DepolorizeAny()
 	require.NoError(t, err)
-	require.Nil(t, wire)
+	require.Equal(t, Any{0}, wire)
 	require.False(t, depolorizer.Done())
 
 	wire, err = depolorizer.DepolorizeAny()
@@ -183,9 +184,9 @@ func TestDepolorizer_DepolorizeRaw(t *testing.T) {
 	require.Equal(t, wire, Raw{6, 102, 111, 111})
 	require.False(t, depolorizer.Done())
 
-	// A WireNull is a nil Raw
+	// A WireNull is not a WireRaw: a Raw cannot be nil
 	wire, err = depolorizer.DepolorizeRaw()
-	require.NoError(t, err)
+	require.ErrorIs(t, err, ErrNullValue)
 	require.Nil(t, wire)
 	require.False(t, depolorizer.Done())
 
@@ -592,8 +593,19 @@ func TestDepolorizer_DepolorizePacked(t *testing.T) {
 		require.Nil(t, err)
 
 		_, err = depolorizer.DepolorizePacked()
-		assert.EqualError(t, err, "incompatible wire: unexpected wiretype 'posint'. expected one of: {pack, document}")
+		assert.EqualError(t, err, "incompatible wire: unexpected wiretype 'posint'. expected one of: {null, pack, document}")
 	})
+}
+
+// TestDepolorizer_Size checks that the Depolorizer stays in the 80-byte size class of the allocator.
+// Each decode allocates a Depolorizer for the wire and one for each pack, so a larger Depolorizer
+// makes all decodes slower (a 96-byte Depolorizer costs 3 % more instructions to decode a Document).
+func TestDepolorizer_Size(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("the size is checked for 64-bit platforms only")
+	}
+
+	require.LessOrEqual(t, unsafe.Sizeof(Depolorizer{}), uintptr(80))
 }
 
 func TestDepolorizer_depolorizeInner(t *testing.T) {
@@ -610,15 +622,15 @@ func TestDepolorizer_depolorizeInner(t *testing.T) {
 		assert.Nil(t, err)
 
 		expected := &Depolorizer{data: readbuffer{WireNull, []byte{}}, depth: depolorizer.depth}
-		expected.track = &expected.open
+		expected.track = expected
 		assert.Equal(t, expected, inner)
-		assert.Same(t, &inner.open, inner.track)
+		assert.Same(t, inner, inner.track)
 
 		inner, err = depolorizer.depolorizeInner()
 		assert.Nil(t, err)
 
 		expected = &Depolorizer{data: readbuffer{WirePosInt, []byte{5}}, depth: depolorizer.depth}
-		expected.track = &expected.open
+		expected.track = expected
 		assert.Equal(t, expected, inner)
 
 		_, err = depolorizer.depolorizeInner()

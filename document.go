@@ -20,6 +20,12 @@ import (
 // only if its type is a DocumentStruct. For a DocumentStruct object, the bytes of the Document are the
 // same as Polorize(object) and decode into the object. For a struct object that is not a DocumentStruct,
 // the Document is a conversion: decode its bytes into a Document and use Get for each value.
+//
+// A struct field or a map value of an interface type without a Polorize method (for example, any) is
+// encoded as the value that it holds, and a nil value of such a type is an error. Polorize returns an error
+// for such a field also in a DocumentStruct, because the decoder rejects an interface target. Thus, the
+// Document of a struct with such a field does not decode into the struct: use Get for each value.
+// A nil interface with a Polorize method is a Null, as in Polorize.
 func PolorizeDocument(object any) (Document, error) {
 	value := reflect.ValueOf(object)
 	if value.Kind() == reflect.Ptr {
@@ -42,7 +48,7 @@ func PolorizeDocument(object any) (Document, error) {
 
 	// Structs
 	case reflect.Struct:
-		return structIntoDoc(value)
+		return structIntoDoc(value, true)
 
 	default:
 		return nil, errors.New("could not encode into document: unsupported type")
@@ -104,14 +110,24 @@ func (doc Document) Get(key string, object any) error {
 // The given object is encoded into its POLO form and inserted, overwriting any existing data.
 // Returns an error if the given object cannot be serialized with Polorize().
 func (doc Document) Set(key string, object any) error {
-	// Polorize the object into its wire form. Return any error that occurs
-	data, err := Polorize(object)
-	if err != nil {
+	return setDocumentValue(doc, key, reflect.ValueOf(object))
+}
+
+// setDocumentValue encodes a reflected value into its POLO form and inserts it for a key of a Document,
+// as Document.Set does for an object. Unlike an object in an any, the reflected value keeps its type:
+// a struct field of an interface type is encoded as an interface, and not as the value that the interface holds.
+//
+// It is a function and not a method of Document, because each method of a type makes the check for
+// a custom Depolorize method (reflect.Type.Implements) slower for each decode into that type.
+func setDocumentValue(doc Document, key string, value reflect.Value) error {
+	// Polorize the value into its wire form. Return any error that occurs
+	polorizer := NewPolorizer()
+	if err := polorizer.polorizeValue(value); err != nil {
 		return fmt.Errorf("document value could not be encoded for key '%v': %w", key, err)
 	}
 
 	// Insert the wire data for the key
-	doc.SetRaw(key, data)
+	doc.SetRaw(key, polorizer.wb.bytes())
 
 	return nil
 }

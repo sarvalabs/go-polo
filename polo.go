@@ -4,10 +4,18 @@ package polo
 // The data of Any can have each WireType that a target type can decode, thus not a reserved wire type
 // and not WireLoad. The decoder and the encoder check the tag of an Any, but not the data after it.
 // The canonical rules apply to that data when the Any is decoded into a typed target.
+//
+// A Null element is Any{0}. The decoder gives Any{0} for a Null, so an Any from the decoder is always
+// a wire that can be decoded later. The encoder writes a nil Any and Any{0} as the same Null.
 type Any []byte
 
 // Raw is a container for raw POLO encoded data.
 // The data of Raw must have type WireRaw with its body being valid POLO data
+//
+// A Raw always holds a wire: the element is 05 and then that wire. Thus, a Raw cannot be "no value".
+// The encoder writes a nil Raw as Raw{0}, which holds a Null (05 00). The decoder never gives a nil Raw,
+// and it rejects a Null (00) for a Raw with an error that matches ErrNullValue, because a Null is not
+// a WireRaw. Use a *Raw for a Raw that is optional.
 type Raw []byte
 
 // Polorizable is an interface for an object that serialize into a Polorizer.
@@ -39,6 +47,11 @@ func Polorize(object any) ([]byte, error) {
 // value. The decoder returns an error if the method returns without an error and did not read:
 //   - the element in the Depolorizer. The only exception is a WireNull, which has no data.
 //   - all the elements of each pack that it unpacked with DepolorizePacked or Unpacked.
+//
+// An element that did not decode is not read. If a method of the Depolorizer (or of a pack that is unpacked
+// from it) consumes an element and returns an error, the Depolorize method must return an error too.
+// If it returns no error, the decoder returns one. ErrInsufficientWire of a Depolorizer that has no elements
+// left is not such an error, because it consumes no element.
 //
 // The decoder cannot check a Depolorize method that the application calls itself. Such code must check Done.
 type Depolorizable interface {
