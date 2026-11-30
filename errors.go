@@ -22,7 +22,7 @@ var (
 	ErrMaxDepthExceeded = errors.New("maximum nesting depth exceeded")
 
 	// ErrNullValue is matched (with errors.Is) by the error for a WireNull that is decoded into a value
-	// that cannot be nil: booleans, integers, floats, strings, arrays, structs (big.Int included) and Raw.
+	// that cannot be a Null: booleans, integers, floats, strings, arrays, structs (big.Int included) and Raw.
 	// A WireNull decodes to nil for pointers, slices, maps and Document, and to Any{0} for an Any.
 	// The error is an IncompatibleWireError and is the same at every nesting level.
 	ErrNullValue = errors.New("nil value")

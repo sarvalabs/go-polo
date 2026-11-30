@@ -202,8 +202,9 @@ func (polorizer *Polorizer) PolorizeBigInt(value *big.Int) {
 // PolorizeRaw encodes a Raw into the Polorizer. Encodes the Raw with the wire type being WireRaw.
 // No check is performed on the Raw wire, and is assumed to be a valid POLO Wire.
 //
-// A Raw always holds a wire, so a nil Raw is the same as Raw{0}: a WireRaw that holds a Null (05 00).
-// It is not a WireNull. Polorize writes a nil Raw in the same way.
+// A nil Raw is written as Raw{0}: a WireRaw that holds a Null (05 00). It is not a WireNull (00),
+// which a Raw target rejects. Polorize writes a nil Raw in the same way. An empty Raw{} is not nil:
+// it is written as a WireRaw without data (05).
 // USE WITH CAUTION: Encoding unsupported wire formats, will lead to serialization failures
 func (polorizer *Polorizer) PolorizeRaw(value Raw) {
 	// A nil Raw holds a Null
@@ -631,8 +632,8 @@ func (polorizer *Polorizer) polorizeValue(value reflect.Value) (err error) {
 
 	// Slice Value
 	case reflect.Slice:
-		// Raw Bytes. This check is before the nil check: a Raw always holds a wire,
-		// so a nil Raw is a WireRaw that holds a Null, and not a WireNull (see PolorizeRaw)
+		// Raw Bytes. This check is before the nil check: a nil Raw is a WireRaw that holds
+		// a Null (05 00), and not a WireNull, which a Raw target rejects (see PolorizeRaw)
 		if value.Type() == rawType {
 			polorizer.PolorizeRaw(value.Bytes())
 

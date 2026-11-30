@@ -35,7 +35,7 @@ func checkDepth(depth int) error {
 
 // Depolorizer is a decoding buffer that can sequentially depolorize object from it.
 // It can check whether there are elements left in the buffer with Done()
-// and peek the WireType of the next element with Peek().
+// and whether the next element is a WireNull with IsNull().
 //
 // A nil *Depolorizer (returned by DepolorizePacked for a WireNull) has no elements:
 // Done returns true, IsNull returns false and every decode returns ErrInsufficientWire.
@@ -168,8 +168,9 @@ func (depolorizer *Depolorizer) peek() (WireType, bool) {
 //
 // The decoded value overwrites the object. A WireNull sets an object that can be nil
 // (pointer, slice, map) to nil, and is an error (ErrNullValue) for any other object.
-// The exceptions are an Any, which is set to Any{0} (the Null element), and an object
-// with a custom Depolorize method, which decides for itself.
+// The exceptions are an Any, which is set to Any{0} (the Null element), a Raw, for which
+// a WireNull is an error because it is not a WireRaw, and an object with a custom
+// Depolorize method, which decides for itself.
 func (depolorizer *Depolorizer) Depolorize(object any) error {
 	// Reflect the object value
 	value := reflect.ValueOf(object)
@@ -426,8 +427,8 @@ func (depolorizer *Depolorizer) DepolorizeDocument() (Document, error) {
 }
 
 // DepolorizeAny attempts to decode an Any from the Depolorizer, consuming one wire element.
-// Returns Any{0} if the element is a WireNull: the Any holds the Null element, so it is never nil
-// and it can always be decoded later.
+// Returns Any{0} if the element is a WireNull: the Any holds the Null element, so it can be decoded later.
+// The Any is not nil if there is no error.
 // Returns an error if there are no elements left, or if the element has a reserved wire type or
 // is a WireLoad, because no target type can decode such an element. All other wire types succeed.
 //
@@ -448,8 +449,9 @@ func (depolorizer *Depolorizer) DepolorizeAny() (Any, error) {
 }
 
 // DepolorizeRaw attempts to decode a Raw from the Depolorizer, consuming one wire element.
-// The Raw is the data of the WireRaw element: the wire that the element holds. A WireRaw that holds
-// a Null (05 00) gives Raw{0}. The Raw is never nil, so it can always be decoded later.
+// The Raw is the data of the WireRaw element: the bytes after the tag, which are not examined.
+// A WireRaw that holds a Null (05 00) gives Raw{0}, and a WireRaw without data (05) gives the empty Raw{}.
+// The Raw is not nil if there is no error.
 // Returns an error if there are no elements left or if the element is not WireRaw.
 // Returns an error that matches ErrNullValue if the element is a WireNull: a WireNull is not a WireRaw.
 func (depolorizer *Depolorizer) DepolorizeRaw() (Raw, error) {
@@ -459,7 +461,7 @@ func (depolorizer *Depolorizer) DepolorizeRaw() (Raw, error) {
 		return nil, err
 	}
 
-	// A Raw cannot be nil
+	// A Null is not a Raw element
 	if data.wire == WireNull {
 		return nil, depolorizer.fail(nullValueError())
 	}
@@ -944,6 +946,13 @@ func (depolorizer *Depolorizer) depolorizeStructDoc(
 	// A key that is not valid UTF-8, or two fields with the same key
 	if info.err != nil {
 		return zeroVal, info.err
+	}
+
+	// A field with a type that no wire decodes into (for example, an interface). The pack form of such
+	// a struct rejects each wire, because each field has an element. A document can leave out the key,
+	// so the type is checked here. Thus, the two forms accept the same field types
+	if info.undecodable != nil {
+		return zeroVal, info.undecodable
 	}
 
 	doc, err := data.decodeDocument(depolorizer.depth + 1)

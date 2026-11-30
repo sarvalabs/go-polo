@@ -23,6 +23,10 @@ type structInfo struct {
 	fields []docField
 	// err is the error of the type as a document: a key that is not valid UTF-8, or a key that two fields have
 	err error
+	// undecodable is the error of the first field with a type that no wire decodes into (see undecodableType).
+	// The decoder returns it for a DocumentStruct, also if the document does not have the key of that field.
+	// The encoder does not use it: PolorizeDocument encodes the value that a field of an interface type holds
+	undecodable error
 }
 
 // structInfoCache holds the structInfo of each struct type that was encoded or decoded (reflect.Type -> *structInfo)
@@ -78,9 +82,55 @@ func newStructInfo(t reflect.Type) *structInfo {
 
 		keys[key] = struct{}{}
 		info.fields = append(info.fields, docField{index: index, key: key})
+
+		if info.undecodable == nil {
+			if cause := undecodableType(field.Type); cause != nil {
+				info.undecodable = newStructFieldError(t, field, cause)
+			}
+		}
 	}
 
 	return info
+}
+
+// undecodableType returns an error if no wire decodes into the type: the decoder does not support the type
+// (an interface, a channel, a function or a complex number), or the type is an array or a struct that holds
+// such a type. It returns nil for a type with a custom Depolorize method, and for a pointer, a slice and a map,
+// because a Null or a pack without elements decodes into them.
+//
+// The decoder gives the same error when it decodes an element into the type. This function gives it without
+// an element, for the field of a DocumentStruct whose key is absent. Without this check, a document that
+// leaves out the key decodes into the struct, but no wire that the encoder writes for the struct does.
+func undecodableType(t reflect.Type) error {
+	if t.Kind() == reflect.Pointer || reflect.PointerTo(t).Implements(depolorizableType) {
+		return nil
+	}
+
+	switch t.Kind() {
+	case reflect.Interface, reflect.Chan, reflect.Func, reflect.Complex64, reflect.Complex128,
+		reflect.Uintptr, reflect.UnsafePointer:
+		return UnsupportedTypeError(t)
+
+	// An array without elements decodes from a pack without elements
+	case reflect.Array:
+		if t.Len() == 0 {
+			return nil
+		}
+
+		return undecodableType(t.Elem())
+
+	// A struct has an element or a document value for each field. A struct type cannot hold itself
+	// (only through a pointer, a slice or a map), so this does not recurse without end
+	case reflect.Struct:
+		if t == bigIntType {
+			return nil
+		}
+
+		return getStructInfo(t).undecodable
+
+	default:
+		return nil
+	}
 }
 
 // unknownKey returns the smallest key of a Document that is not the key of a field

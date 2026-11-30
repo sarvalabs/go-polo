@@ -13,19 +13,25 @@
 //     A Null decodes to nil. Depolorize overwrites the target, so a Null sets it to nil.
 //   - An Any holds one element that is not decoded. A Null decodes to Any{0}: the Any holds the Null
 //     element, so it can be decoded later.
-//   - A Raw holds the wire of a WireRaw element, so it cannot be nil. A Null is an error, as for
-//     a string. The encoder writes a nil Raw as a WireRaw that holds a Null (05 00), which decodes
-//     to Raw{0}. Thus, a Raw from the decoder can always be decoded later.
+//   - A Raw holds the data of a WireRaw element: the bytes after the tag 05. The data is usually a wire,
+//     but it can be any bytes, also none. A Null (00) is not a WireRaw, so it is an error, as for a string.
+//     A WireRaw that holds a Null (05 00) decodes to Raw{0}, and a WireRaw without data (05) decodes to
+//     the empty Raw{}. They are different values. The encoder writes a nil Raw as Raw{0} (05 00).
 //   - For a pointer, the decoder consumes a Null and returns a nil pointer before it decodes the
 //     element type. A custom Depolorize method of the element type is not called for a Null.
-//   - Booleans, integers, floats, strings, arrays (also [N]byte), structs, big.Int values and Raw cannot
-//     be nil. A Null is an error at every level: at the top level, in a struct field, in a slice,
-//     array or map. The error is an IncompatibleWireError and matches ErrNullValue with errors.Is.
+//   - Booleans, integers, floats, strings, arrays (also [N]byte), structs and big.Int values cannot
+//     be nil, and a Raw is not a Null. A Null is an error for them at every level: at the top level, in
+//     a struct field, in a slice, array or map. The error is an IncompatibleWireError and matches
+//     ErrNullValue with errors.Is.
 //   - A type that is not a pointer and has a custom Depolorize method receives the Null and decides
 //     for itself. It can return a value or an error that matches ErrNullValue.
 //   - An interface is not a target, also not for a Null, because the wire does not tell which concrete
 //     type to decode. Use the concrete type, or decode into Any and decode the Any later. An interface
 //     with a Polorize method encodes the value that it holds, so a nil interface encodes as a Null.
+//
+// An Any or a Raw that the decoder reads from an element is not nil. The zero value of both types is nil,
+// and a nil Any or Raw is not a wire. The field of a DocumentStruct whose key is absent keeps its zero value,
+// so check such a field for nil before a later decode.
 //
 // The typed methods of a Depolorizer follow the same rule. DepolorizeBytes, DepolorizeBigInt,
 // DepolorizeDocument and DepolorizePacked return nil for a Null, and DepolorizeAny returns Any{0}.
@@ -109,6 +115,12 @@
 // in Polorize. PolorizeDocument only converts values into a Document, so it encodes a field or a map value
 // of such an interface type (for example, any) as the value that it holds.
 //
+// The decoder rejects a DocumentStruct type that has a field of a type that no wire decodes into: an interface,
+// a channel, a function or a complex number, or an array or a struct that holds one. The error does not depend
+// on the document, so it is also returned for a document without the key of that field. A struct that is a
+// pack has the same result, because a pack has an element for each field. Thus, the two forms accept the same
+// field types. A pointer, a slice and a map are not such types: a Null decodes into them.
+//
 // The canonical rule stops in these cases:
 //
 //   - Any and Raw hold encoded data as is. The decoder checks only the tag of an Any: the tag is canonical,
@@ -116,8 +128,9 @@
 //     The encoder (PolorizeAny) applies the same checks, so it cannot write an Any that the decoder rejects.
 //     The data after the tag is not examined, because its rules depend on the target type: for example,
 //     06 ff is valid bytes but not a valid string. Thus, an Any accepts 03 05 and 03 00 05. The content of
-//     a Raw is not examined at all. The canonical rules apply when the data is decoded into a typed target.
-//     Polorize and Polorizer.PolorizeRaw write a nil Raw as Raw{0} (a WireRaw that holds a Null).
+//     a Raw is not examined at all: it can be any bytes, also none (05 is the empty Raw{}). The canonical
+//     rules apply when the data is decoded into a typed target. Polorize and Polorizer.PolorizeRaw write
+//     a nil Raw as Raw{0} (a WireRaw that holds a Null).
 //   - Absent keys of a DocumentStruct. The decoder gives the zero value to the field of an absent key,
 //     because another encoder (for example, the PISA runtime) leaves out the key of a field that has no
 //     value. The encoder writes all the keys. Thus, a document without a key and the document with the
@@ -125,7 +138,8 @@
 //     cannot hold data that the struct does not read.
 //   - Custom codecs. The author of a Polorize and Depolorize method must make sure that the type has one
 //     wire. The decoder checks one part of this: it returns an error if a custom Depolorize method does not
-//     read all the data of its element, or ignores the error of an element that did not decode
+//     read all the data of its element, or ignores the error of an element that did not decode, also the
+//     error for a Null. A method that accepts a Null tests for it with IsNull before the read
 //     (see Depolorizable).
 //
 // The encoder has no nesting limit. It can write a wire with more levels than the decoder accepts

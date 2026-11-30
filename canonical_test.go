@@ -579,7 +579,7 @@ func TestN3_TypedMethods(t *testing.T) {
 	})
 
 	t.Run("nil raw", func(t *testing.T) {
-		// A Raw always holds a wire. Polorize and PolorizeRaw write a nil Raw as a WireRaw
+		// A nil Raw is not a Null. Polorize and PolorizeRaw write a nil Raw as a WireRaw
 		// that holds a Null (05 00), which is the wire of Raw{0}
 		for _, value := range []Raw{nil, {0}} {
 			wire, err := Polorize(value)
@@ -726,11 +726,9 @@ func TestCanonical_AnyEncode(t *testing.T) {
 	}
 }
 
-// TestPolorizableInterface checks that an interface with a Polorize method encodes the value that it holds,
-// with the same wire as a field of the concrete type. A nil interface used to panic. An interface is
-// not a target for the decoder, so the wire decodes only into the concrete type.
-// TestAnyNull checks that an Any and a Raw from the decoder are never nil, so they always decode later:
-// an Any holds the Null element (00), and a Raw holds the wire of its element (00 for the element 05 00).
+// TestAnyNull checks the Null rules of an Any and a Raw. An Any that reads a Null holds the Null element (00),
+// so it decodes later. A Raw holds the data of its element: 05 is Raw{}, 05 00 is Raw{0} and a Null (00) is
+// an error. A nil Any or a nil Raw comes only from the field of an absent key of a DocumentStruct.
 func TestAnyNull(t *testing.T) {
 	t.Run("an Any from a Null decodes later", func(t *testing.T) {
 		// The procedure for a value of an interface type: decode into an Any, and decode the Any later
@@ -779,7 +777,59 @@ func TestAnyNull(t *testing.T) {
 		require.Equal(t, wire, encoded)
 	})
 
-	t.Run("a Raw is never nil", func(t *testing.T) {
+	t.Run("a Raw is the data of a Raw element", func(t *testing.T) {
+		// The data of a Raw element can be any bytes, also none. Thus, 05 is the empty Raw{} and 05 00 is
+		// Raw{0}, a Raw that holds a Null. They are different values, and each one makes a round trip
+		tests := []struct {
+			wire  []byte
+			value Raw
+		}{
+			{[]byte{5}, Raw{}},
+			{[]byte{5, 0}, Raw{0}},
+			{[]byte{5, 0xff}, Raw{0xff}},
+			{[]byte{5, 5}, Raw{5}},
+			{[]byte{5, 5, 0}, Raw{5, 0}},
+		}
+
+		for _, test := range tests {
+			var raw Raw
+
+			require.NoError(t, Depolorize(&raw, test.wire))
+			require.NotNil(t, raw)
+			require.Equal(t, test.value, raw)
+
+			depolorizer, err := NewDepolorizer(test.wire)
+			require.NoError(t, err)
+
+			raw, err = depolorizer.DepolorizeRaw()
+			require.NoError(t, err)
+			require.NotNil(t, raw)
+			require.Equal(t, test.value, raw)
+
+			wire, err := Polorize(test.value)
+			require.NoError(t, err)
+			require.Equal(t, test.wire, wire)
+
+			polorizer := NewPolorizer()
+			polorizer.PolorizeRaw(test.value)
+			require.Equal(t, test.wire, polorizer.Bytes())
+		}
+
+		// In a list, 05 and 05 00 are different elements
+		requireRoundtrip(t, hexWire(t, "0e2f050500"), []Raw{{}, {0}})
+
+		// The same for the values of a Document: a value without data and a value that holds a Null
+		requireRoundtrip(t, hexWire(t, "0d4f0615162561"+"62"+"00"), Document{"a": Raw{}, "b": Raw{0}})
+
+		// The empty Raw holds no wire, so it does not decode later. Raw{0} decodes as a Null
+		pointer := new(uint64)
+
+		require.ErrorContains(t, Depolorize(&pointer, Raw{}), "malformed tag")
+		require.NoError(t, Depolorize(&pointer, Raw{0}))
+		require.Nil(t, pointer)
+	})
+
+	t.Run("a Null is not a Raw", func(t *testing.T) {
 		// A Raw target accepts only a Raw element. 00 is a Null element, so it is an error,
 		// as 06 41 (a Word) is. Thus, each Raw has one wire
 		raw := Raw{3, 5}
@@ -812,7 +862,38 @@ func TestAnyNull(t *testing.T) {
 		require.Equal(t, Raw{0}, object.X)
 		require.NoError(t, Depolorize(&pointer, object.X))
 	})
+
+	t.Run("absent key of a document struct", func(t *testing.T) {
+		// The field of an absent key keeps its zero value, which is nil for an Any and a Raw.
+		// This is the only nil Any and nil Raw that the decoder gives
+		var object canonicalAnyDoc
+
+		require.NoError(t, Depolorize(&object, []byte{13, 15}))
+		require.Nil(t, object.A)
+		require.Nil(t, object.R)
+
+		// A nil Any and a nil Raw are not wires, so they do not decode later
+		pointer := new(uint64)
+
+		require.ErrorContains(t, Depolorize(&pointer, object.A), "malformed tag")
+		require.ErrorContains(t, Depolorize(&pointer, object.R), "malformed tag")
+
+		// The encoder writes all the keys: the nil Any as a Null and the nil Raw as a Raw that holds a Null.
+		// These bytes decode to Any{0} and Raw{0}
+		wire, err := Polorize(object)
+		require.NoError(t, err)
+		require.Equal(t, hexWire(t, "0d4f06152635"+"41"+"00"+"52"+"0500"), wire)
+		requireRoundtrip(t, wire, canonicalAnyDoc{Any{0}, Raw{0}})
+	})
 }
+
+// canonicalAnyDoc is a DocumentStruct with an Any and a Raw field
+type canonicalAnyDoc struct {
+	A Any
+	R Raw
+}
+
+func (canonicalAnyDoc) PoloDocument() {}
 
 // docInterface is a DocumentStruct with a field of an interface type that has a Polorize method
 type docInterface struct{ X Polorizable }
@@ -944,6 +1025,157 @@ func TestDocumentStructInterface(t *testing.T) {
 	})
 }
 
+// Document structs with a field that no wire decodes into, directly or in an array or a struct
+type (
+	docArrayInterface struct{ V [2]any }
+	docPackInterface  struct{ V struct{ In any } }
+	docNestedDoc      struct{ V docPlainInterface }
+	docChannel        struct{ V chan int }
+	docFunction       struct{ V func() }
+	docComplex        struct{ V complex128 }
+	docSecondField    struct {
+		A uint64
+		V any
+	}
+)
+
+func (docArrayInterface) PoloDocument() {}
+func (docPackInterface) PoloDocument()  {}
+func (docNestedDoc) PoloDocument()      {}
+func (docChannel) PoloDocument()        {}
+func (docFunction) PoloDocument()       {}
+func (docComplex) PoloDocument()        {}
+func (docSecondField) PoloDocument()    {}
+
+// Document structs with a field of an unsupported type behind a type that can be nil or empty,
+// or in a field that is not encoded. A document decodes into them, and the result encodes
+type (
+	docPointerInterface struct{ V *any }
+	docSliceInterface   struct{ V []any }
+	docMapInterface     struct{ V map[string]any }
+	docEmptyArray       struct{ V [0]any }
+	docPointerStruct    struct{ V *docPlainInterface }
+	docSkippedInterface struct {
+		A uint64
+		V any `polo:"-"`
+		_ any
+	}
+)
+
+func (docPointerInterface) PoloDocument() {}
+func (docSliceInterface) PoloDocument()   {}
+func (docMapInterface) PoloDocument()     {}
+func (docEmptyArray) PoloDocument()       {}
+func (docPointerStruct) PoloDocument()    {}
+func (docSkippedInterface) PoloDocument() {}
+
+// TestDocumentStructUndecodableField checks that the decoder rejects a document struct with a field of a type
+// that no wire decodes into, also if the document does not have the key of that field. A struct that is a pack
+// has an element for each field, so each wire is an error for it. A document can leave out a key, so the
+// decoder checks the type. Thus, the two forms accept the same field types.
+func TestDocumentStructUndecodableField(t *testing.T) {
+	// A document without keys, and a document with the key 'V' and the value 03 05
+	empty, present := []byte{13, 15}, hexWire(t, "0d2f0615560305")
+
+	t.Run("rejected", func(t *testing.T) {
+		tests := []struct {
+			target any
+			field  string
+			cause  string
+		}{
+			{new(docPlainInterface), "polo.docPlainInterface.V <interface {}>", "interface {} [interface]"},
+			{new(docInterface), "polo.docInterface.X <polo.Polorizable>", "polo.Polorizable [interface]"},
+			{new(docArrayInterface), "polo.docArrayInterface.V <[2]interface {}>", "interface {} [interface]"},
+			{new(docPackInterface), "polo.docPackInterface.V <struct { In interface {} }>", "interface {} [interface]"},
+			{new(docNestedDoc), "polo.docNestedDoc.V <polo.docPlainInterface>", "interface {} [interface]"},
+			{new(docChannel), "polo.docChannel.V <chan int>", "chan int [chan]"},
+			{new(docFunction), "polo.docFunction.V <func()>", "func() [func]"},
+			{new(docComplex), "polo.docComplex.V <complex128>", "complex128 [complex128]"},
+			{new(docSecondField), "polo.docSecondField.V <interface {}>", "interface {} [interface]"},
+		}
+
+		for _, test := range tests {
+			t.Run(reflect.TypeOf(test.target).Elem().Name(), func(t *testing.T) {
+				// The error is the same for a document with the key and for a document without it
+				for _, wire := range [][]byte{empty, present} {
+					err := Depolorize(test.target, wire)
+					require.ErrorContains(t, err, "incompatible wire: struct field ["+test.field+"]: ")
+					require.ErrorContains(t, err, "incompatible value error: unsupported type: "+test.cause)
+					require.ErrorAs(t, err, new(IncompatibleValueError))
+				}
+
+				// Also in a list, and in a field of a struct that is a pack
+				list := reflect.New(reflect.SliceOf(reflect.TypeOf(test.target).Elem()))
+				require.ErrorContains(t, Depolorize(list.Interface(), hexWire(t, "0e1f0d0f")), "unsupported type: ")
+
+				// A Null for a pointer to the struct is a nil pointer, as for each other type
+				pointer := reflect.New(reflect.TypeOf(test.target))
+				require.NoError(t, Depolorize(pointer.Interface(), []byte{0}))
+				require.True(t, pointer.Elem().IsNil())
+			})
+		}
+	})
+
+	t.Run("the pack form rejects each wire", func(t *testing.T) {
+		// The same field in a struct that is a pack: a pack has an element for each field
+		for _, wire := range []string{"0e1f00", "0e1f0305", "0e0f"} {
+			require.Error(t, Depolorize(new(struct{ V any }), hexWire(t, wire)))
+		}
+	})
+
+	t.Run("accepted", func(t *testing.T) {
+		tests := []struct {
+			target any
+			wire   string
+		}{
+			{new(docPointerInterface), "0d2f06155600"},
+			{new(docSliceInterface), "0d2f06155600"},
+			{new(docMapInterface), "0d2f06155600"},
+			{new(docEmptyArray), "0d2f0615560e0f"},
+			{new(docPointerStruct), "0d2f06155600"},
+			{new(docSkippedInterface), "0d2f06154103"},
+		}
+
+		for _, test := range tests {
+			t.Run(reflect.TypeOf(test.target).Elem().Name(), func(t *testing.T) {
+				// The document without keys decodes, and the result encodes with all the keys
+				require.NoError(t, Depolorize(test.target, empty))
+
+				wire, err := Polorize(test.target)
+				require.NoError(t, err)
+				require.Equal(t, hexWire(t, test.wire), wire)
+
+				// These bytes make a round trip
+				requireRoundtrip(t, wire, reflect.ValueOf(test.target).Elem().Interface())
+			})
+		}
+	})
+
+	t.Run("custom Depolorize method", func(t *testing.T) {
+		// A type with a custom Depolorize method decides for itself, so it is not checked
+		type Object struct {
+			V     customNullable
+			Other *any
+		}
+
+		require.NoError(t, undecodableType(reflect.TypeFor[Object]()))
+		require.NoError(t, undecodableType(reflect.TypeFor[big.Int]()))
+		require.NoError(t, undecodableType(reflect.TypeFor[struct{ V big.Int }]()))
+		require.NoError(t, undecodableType(reflect.TypeFor[[4]byte]()))
+		require.Error(t, undecodableType(reflect.TypeFor[struct{ V uintptr }]()))
+	})
+
+	t.Run("PolorizeDocument still converts the type", func(t *testing.T) {
+		// The check is only in the decoder. PolorizeDocument encodes the value that the field holds
+		document, err := PolorizeDocument(docSecondField{A: 1, V: "a"})
+		require.NoError(t, err)
+		require.Equal(t, Document{"A": Raw{3, 1}, "V": Raw{6, 'a'}}, document)
+	})
+}
+
+// TestPolorizableInterface checks that an interface with a Polorize method encodes the value that it holds,
+// with the same wire as a field of the concrete type. A nil interface used to panic. An interface is
+// not a target for the decoder, so the wire decodes only into the concrete type.
 func TestPolorizableInterface(t *testing.T) {
 	type Concrete struct{ X *customNullable }
 
