@@ -171,6 +171,10 @@ func (depolorizer *Depolorizer) peek() (WireType, bool) {
 // The exceptions are an Any, which is set to Any{0} (the Null element), a Raw, for which
 // a WireNull is an error because it is not a WireRaw, and an object with a custom
 // Depolorize method, which decides for itself.
+//
+// The decoder makes the value from the type of the object only. It does not read the value
+// that the object holds before the decode. Thus, an interface that holds a value of a concrete
+// type is not a target, and a custom Depolorize method is called on a new value.
 func (depolorizer *Depolorizer) Depolorize(object any) error {
 	// Reflect the object value
 	value := reflect.ValueOf(object)

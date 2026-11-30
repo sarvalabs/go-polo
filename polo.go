@@ -104,6 +104,9 @@ type DocumentStruct interface {
 
 // Depolorize deserializes a POLO encoded byte slice into an object.
 // Throws an error if the wire cannot be parsed or if the object is not a pointer.
+//
+// The decoded value overwrites the object. The decoder makes this value from the type of the object only:
+// it does not read the value that the object holds before the decode (see the package documentation).
 func Depolorize(object any, data []byte) error {
 	// Create a new depolorizer from the data
 	depolorizer, err := NewDepolorizer(data)

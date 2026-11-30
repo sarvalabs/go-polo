@@ -67,6 +67,8 @@ Null means nil. The target type decides what a Null (`WireNull`) decodes to:
 - A type that is not a pointer and has a custom `Depolorize` method receives the Null and decides for itself.
 - Interfaces are not supported as targets, also not for a Null: the wire does not tell which concrete type to decode. Use the concrete type, or decode into `Any` and decode the `Any` later. An interface with a `Polorize` method encodes the value that it holds, so a nil interface encodes as a Null, as a nil pointer does.
 
+The decoder makes a new value from the type of the target, and that value replaces the target. The decoder does not read the value that the target holds before the decode. Thus, an interface that holds a value of a concrete type is also not a target, for example a struct field of type `any` that is set to a struct before the decode. For the same reason, a custom `Depolorize` method is called on a new value and does not see the contents of the target. If the caller knows the concrete type, a struct can have a type parameter for the type of the field.
+
 An `Any` or a `Raw` that the decoder reads from an element is not nil. The zero value of both types is nil, and a nil `Any` or `Raw` is not a wire. The field of a `DocumentStruct` whose key is absent keeps its zero value, so check such a field for nil before you decode it later.
 
 The typed `Depolorizer` methods follow the same rule. `DepolorizeBytes`, `DepolorizeBigInt`, `DepolorizeDocument` and `DepolorizePacked` return nil for a Null, and `DepolorizeAny` returns `Any{0}`. A nil `*Depolorizer` has no elements. `DepolorizeBool`, `DepolorizeString`, the integer and float methods, `DepolorizeBytes32` and `DepolorizeRaw` return an error that matches `polo.ErrNullValue`.
