@@ -1219,6 +1219,196 @@ func TestPolorizableInterface(t *testing.T) {
 	require.EqualError(t, err, "incompatible value error: unsupported type: interface {} [interface]")
 }
 
+// pointerCodec has its two custom methods on the pointer receiver. Its wire is a pack of B, then A.
+// The wire of the same struct without the methods is a pack of A, then B, so the test sees which one is written.
+type pointerCodec struct{ A, B uint64 }
+
+func (codec *pointerCodec) Polorize() (*Polorizer, error) {
+	polorizer := NewPolorizer()
+	polorizer.PolorizeUint(codec.B)
+	polorizer.PolorizeUint(codec.A)
+
+	return polorizer, nil
+}
+
+func (codec *pointerCodec) Depolorize(depolorizer *Depolorizer) (err error) {
+	if depolorizer, err = depolorizer.Unpacked(); err != nil {
+		return err
+	}
+
+	if codec.B, err = depolorizer.DepolorizeUint64(); err != nil {
+		return err
+	}
+
+	codec.A, err = depolorizer.DepolorizeUint64()
+
+	return err
+}
+
+// pointerCodecWords is a type that is not a struct, with its two custom methods on the pointer receiver.
+// Its wire is one string of the words.
+type pointerCodecWords []string
+
+func (words *pointerCodecWords) Polorize() (*Polorizer, error) {
+	polorizer := NewPolorizer()
+	polorizer.PolorizeString(strings.Join(*words, " "))
+
+	return polorizer, nil
+}
+
+func (words *pointerCodecWords) Depolorize(depolorizer *Depolorizer) error {
+	text, err := depolorizer.DepolorizeString()
+	if err != nil {
+		return err
+	}
+
+	*words = strings.Split(text, " ")
+
+	return nil
+}
+
+// pointerEncoder has only a Polorize method, on the pointer receiver
+type pointerEncoder struct{ A uint64 }
+
+func (encoder *pointerEncoder) Polorize() (*Polorizer, error) {
+	polorizer := NewPolorizer()
+	polorizer.PolorizeString("custom")
+
+	return polorizer, nil
+}
+
+type (
+	pointerCodecDoc        struct{ X pointerCodec }
+	pointerCodecDocPointer struct{ X *pointerCodec }
+)
+
+func (pointerCodecDoc) PoloDocument()        {}
+func (pointerCodecDocPointer) PoloDocument() {}
+
+// TestPointerReceiverPolorize checks that a Polorize method with a pointer receiver also encodes a value that
+// is not a pointer. The decoder calls the Depolorize method of *T for a target of type T. The encoder used to
+// call the Polorize method only for a *T, and it encoded a T as a struct without the method. Thus, a T and
+// a *T had different wires, and the wire of a T did not decode (or it decoded into a different value).
+func TestPointerReceiverPolorize(t *testing.T) {
+	codec := pointerCodec{A: 1, B: 2}
+	words := pointerCodecWords{"a", "b"}
+
+	t.Run("wire", func(t *testing.T) {
+		// The pack of B, then A
+		requireRoundtrip(t, hexWire(t, "0e2f03130201"), codec)
+		requireRoundtrip(t, hexWire(t, "0e2f03130201"), &codec)
+		requireRoundtrip(t, hexWire(t, "06612062"), words)
+		requireRoundtrip(t, hexWire(t, "06612062"), &words)
+	})
+
+	type (
+		inner         struct{ X pointerCodecWords }
+		innerPointer  struct{ X *pointerCodecWords }
+		nested        struct{ In inner }
+		nestedPointer struct{ In innerPointer }
+	)
+
+	// Each value has the wire of the same value with a pointer, which already called the method
+	tests := []struct {
+		name    string
+		value   any
+		pointer any
+	}{
+		{"value", codec, &codec},
+		{"type that is not a struct", words, &words},
+		{"struct field", struct{ X pointerCodec }{codec}, struct{ X *pointerCodec }{&codec}},
+		{"pointer to a struct", &struct{ X pointerCodec }{codec}, &struct{ X *pointerCodec }{&codec}},
+		{"nested struct field", nested{inner{words}}, nestedPointer{innerPointer{&words}}},
+		{"slice element", []pointerCodec{codec, {A: 3}}, []*pointerCodec{&codec, {A: 3}}},
+		{"array element", [1]pointerCodec{codec}, [1]*pointerCodec{&codec}},
+		{"map value", map[string]pointerCodec{"k": codec}, map[string]*pointerCodec{"k": &codec}},
+		{"document struct field", pointerCodecDoc{codec}, pointerCodecDocPointer{&codec}},
+		{"zero value", pointerCodec{}, &pointerCodec{}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			expected, err := Polorize(test.pointer)
+			require.NoError(t, err)
+
+			wire, err := Polorize(test.value)
+			require.NoError(t, err)
+			require.Equal(t, expected, wire)
+
+			// The wire decodes into the type of the value and into the type with the pointer
+			requireRoundtrip(t, wire, test.value)
+			requireRoundtrip(t, wire, test.pointer)
+		})
+	}
+
+	t.Run("Polorizer", func(t *testing.T) {
+		polorizer := NewPolorizer()
+		require.NoError(t, polorizer.Polorize(codec))
+		require.Equal(t, hexWire(t, "0e2f03130201"), polorizer.Bytes())
+	})
+
+	t.Run("PolorizeDocument", func(t *testing.T) {
+		expected := Document{"X": Raw(hexWire(t, "0e2f03130201"))}
+
+		// A field of a struct, a value of a map, and a value in an interface
+		for _, object := range []any{
+			struct{ X pointerCodec }{codec},
+			&struct{ X pointerCodec }{codec},
+			map[string]pointerCodec{"X": codec},
+			map[string]any{"X": codec},
+			map[string]any{"X": &codec},
+		} {
+			document, err := PolorizeDocument(object)
+			require.NoError(t, err)
+			require.Equal(t, expected, document)
+		}
+	})
+
+	t.Run("nil pointer", func(t *testing.T) {
+		// A nil pointer is a Null. The method is not called
+		wire, err := Polorize((*pointerCodec)(nil))
+		require.NoError(t, err)
+		require.Equal(t, []byte{0}, wire)
+	})
+
+	t.Run("the value is not changed", func(t *testing.T) {
+		object := struct{ X pointerCodec }{codec}
+
+		_, err := Polorize(object)
+		require.NoError(t, err)
+		require.Equal(t, codec, object.X)
+	})
+
+	t.Run("a type with only a Polorize method", func(t *testing.T) {
+		// The wire of the value was the wire of the struct (0e1f0307), and the wire of the pointer was the string
+		for _, object := range []any{
+			pointerEncoder{A: 7},
+			&pointerEncoder{A: 7},
+			struct{ X pointerEncoder }{pointerEncoder{A: 7}}.X,
+			[]pointerEncoder{{A: 7}}[0],
+		} {
+			wire, err := Polorize(object)
+			require.NoError(t, err)
+			require.Equal(t, hexWire(t, "06637573746f6d"), wire)
+		}
+	})
+
+	t.Run("an error of the method", func(t *testing.T) {
+		_, err := Polorize(struct{ X pointerInvalidString }{})
+		require.ErrorIs(t, err, ErrInvalidUTF8)
+	})
+}
+
+// pointerInvalidString has a Polorize method on the pointer receiver that writes a string that is not valid UTF-8
+type pointerInvalidString struct{}
+
+func (*pointerInvalidString) Polorize() (*Polorizer, error) {
+	polorizer := NewPolorizer()
+	polorizer.PolorizeString("\xff")
+
+	return polorizer, nil
+}
+
 // TestCanonical_Rejected checks every non-canonical wire that v0.4.10 accepted (and more)
 func TestCanonical_Rejected(t *testing.T) {
 	type Pair struct {

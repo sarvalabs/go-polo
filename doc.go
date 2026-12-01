@@ -3,7 +3,8 @@
 //
 // Polorize encodes a value into its POLO wire and Depolorize decodes a wire into a value, using reflection.
 // Types can implement Polorizable and Depolorizable for a custom encoding, built with a Polorizer and
-// read with a Depolorizer.
+// read with a Depolorizer. The two methods can have a pointer receiver: the encoder and the decoder
+// also call them for a value that is not a pointer, so a T and a *T have the same wire.
 //
 // # Null values
 //

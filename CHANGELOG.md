@@ -102,6 +102,13 @@ into a `[32]byte` does. It used to return an `IncompatibleValueError` for a long
   into a `Raw`. Thus, the bytes of a value with a nil `Raw` (for example, in a struct field) change, and
   the new bytes decode to `Raw{0}`. An empty `Raw{}` is not nil: it is written as `05`, as before.
   Use a `*Raw` for a `Raw` that is optional.
+- **A `Polorize` method with a pointer receiver** also encodes a value that is not a pointer: a `T` passed
+  to `Polorize`, a struct field, a slice or array element, or a map value of type `T`, with the method on `*T`.
+  The encoder used to call the method only for a `*T`, and it encoded a `T` as the struct (or the slice,
+  and so on) without the method. The decoder always called the `Depolorize` method of `*T` for a target of
+  type `T`. Thus, a `T` and a `*T` had different wires, and the wire of a `T` did not decode with the custom
+  method, or decoded into a different value. Now the bytes of such a `T` are the bytes of the `*T`.
+  Data that an earlier version wrote for a `T` in this way decodes only if the `Depolorize` method accepts it.
 - **A Null into a value that cannot be nil** is an error. go-polo doesn't write a Null for such a value,
   but hand-written code can (`PolorizeNull`, an empty custom `Polorize`, or a placeholder `[]byte{0}`).
 - **A pointer to a type with a custom codec** decodes a Null as nil. It used to call the custom `Depolorize`,

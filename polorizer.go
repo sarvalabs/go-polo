@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"reflect"
 	"sort"
+	"sync"
 )
 
 var (
@@ -560,6 +561,84 @@ func (polorizer *Polorizer) polorizePolorizable(value reflect.Value) error {
 	return polorizer.polorizeInner(inner)
 }
 
+// polorizeMethod tells which type has the Polorize method that encodes the values of a type
+type polorizeMethod uint8
+
+const (
+	// polorizeMethodNone: the type does not have a Polorize method, and its pointer type does not have it
+	polorizeMethodNone polorizeMethod = iota
+	// polorizeMethodOfType: the type has the method (a value receiver, a pointer type or an interface)
+	polorizeMethodOfType
+	// polorizeMethodOfPointer: only the pointer type has the method (a pointer receiver)
+	polorizeMethodOfPointer
+)
+
+var (
+	// predeclaredTypes holds the predeclared type of each kind that the encoder writes (for example, string
+	// for reflect.String). A predeclared type has no methods. A defined type of the same kind can have them.
+	predeclaredTypes = [reflect.UnsafePointer + 1]reflect.Type{
+		reflect.Bool:    reflect.TypeOf(false),
+		reflect.Int:     reflect.TypeOf(int(0)),
+		reflect.Int8:    reflect.TypeOf(int8(0)),
+		reflect.Int16:   reflect.TypeOf(int16(0)),
+		reflect.Int32:   reflect.TypeOf(int32(0)),
+		reflect.Int64:   reflect.TypeOf(int64(0)),
+		reflect.Uint:    reflect.TypeOf(uint(0)),
+		reflect.Uint8:   reflect.TypeOf(uint8(0)),
+		reflect.Uint16:  reflect.TypeOf(uint16(0)),
+		reflect.Uint32:  reflect.TypeOf(uint32(0)),
+		reflect.Uint64:  reflect.TypeOf(uint64(0)),
+		reflect.Float32: float32Type,
+		reflect.Float64: reflect.TypeOf(float64(0)),
+		reflect.String:  reflect.TypeOf(""),
+	}
+
+	// polorizeMethodCache holds the polorizeMethod of each type that was encoded (reflect.Type -> polorizeMethod)
+	polorizeMethodCache sync.Map
+)
+
+// polorizeMethodOf returns which type has the Polorize method that encodes the value: the type of the value,
+// its pointer type, or none of them. The check of the two method sets is slow, so it is made once for each
+// type, and not at all for a predeclared type.
+func polorizeMethodOf(value reflect.Value) polorizeMethod {
+	t := value.Type()
+	if predeclaredTypes[value.Kind()] == t {
+		return polorizeMethodNone
+	}
+
+	if method, ok := polorizeMethodCache.Load(t); ok {
+		return method.(polorizeMethod) //nolint:forcetypeassert // the cache holds only polorizeMethod
+	}
+
+	method := polorizeMethodNone
+
+	switch {
+	case t.Implements(polorizableType):
+		method = polorizeMethodOfType
+	// The pointer type of a pointer or of an interface has no methods
+	case reflect.PointerTo(t).Implements(polorizableType):
+		method = polorizeMethodOfPointer
+	}
+
+	polorizeMethodCache.Store(t, method)
+
+	return method
+}
+
+// pointerTo returns a pointer to the value, to call a method with a pointer receiver. If the value has
+// an address (the field of a struct behind a pointer, the element of a slice), the pointer is that address.
+// If it does not (a value in an interface, the value of a map), the pointer is to a copy of the value.
+func pointerTo(value reflect.Value) reflect.Value {
+	if value.CanAddr() {
+		return value.Addr()
+	}
+
+	pointer := reflect.New(value.Type())
+	pointer.Elem().Set(value)
+
+	return pointer
+}
+
 // polorizeValue accepts a reflect.Value and encodes it into the Polorizer.
 // The underlying value can be any type apart from channels, functions and interfaces.
 // The only supported interfaces are those with a Polorize method: they encode the value that they hold.
@@ -579,7 +658,8 @@ func (polorizer *Polorizer) polorizeValue(value reflect.Value) (err error) {
 	}
 
 	// Polorizable Type
-	if value.Type().Implements(polorizableType) {
+	switch polorizeMethodOf(value) {
+	case polorizeMethodOfType:
 		// An interface with a Polorize method encodes the value that it holds. Thus, it gives the
 		// same wire as a field of the concrete type: a nil interface and a nil pointer are a WireNull.
 		if value.Kind() == reflect.Interface {
@@ -593,6 +673,13 @@ func (polorizer *Polorizer) polorizeValue(value reflect.Value) (err error) {
 		}
 
 		return polorizer.polorizePolorizable(value)
+
+	// The method has a pointer receiver, so it is called on a pointer to the value. Thus, a T and a *T have
+	// the same wire. The decoder has the same rule: it calls the Depolorize method of *T for a target of type T.
+	case polorizeMethodOfPointer:
+		return polorizer.polorizePolorizable(pointerTo(value))
+
+	case polorizeMethodNone:
 	}
 
 	// Check the kind of value

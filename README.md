@@ -51,6 +51,8 @@ POLO describes two buffers, `Polorizer` and `Depolorizer` which are write-only a
 
 **Note**: This capability can be dangerous if not implemented correctly, it generally recommended that both interfaces be implemented and are evenly capable of encoding/decoding the same contents to avoid inconsistency. It is intended to be used for object such as Go Interfaces which are not supported by default when using the reflection based `Polorize` and `Depolorize` functions.
 
+A `Polorize` method can have a value receiver or a pointer receiver. With a pointer receiver, the encoder also calls it for a value that is not a pointer, for example a struct field of type `T` with the method on `*T`. Thus, a `T` and a `*T` have the same wire, and the encoder uses the custom method for the same types as the decoder.
+
 A custom `Depolorize` method must read all the data of its element. The decoder returns an error if the method leaves the element unread (a Null is the only exception), or if it does not read all the elements of a pack that it unpacked. An element that did not decode is not read: the decoder also returns an error if the method returns no error after a decode of an element gave an error. This is also the rule for a Null: a method that accepts a Null must test for it with `IsNull()` before the read, and it cannot ignore the error that matches `polo.ErrNullValue`. If you call a `Depolorize` method yourself, check `Done()`.
 
 ### Differential Messaging (Coming Soon)

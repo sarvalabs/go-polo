@@ -30,6 +30,12 @@ type Raw []byte
 // Polorizable is an interface for an object that serialize into a Polorizer.
 //
 // If the Polorizer that the method returns has an error (see Polorizer.Err), the encoder returns that error.
+//
+// The method can have a value receiver or a pointer receiver. A method with a pointer receiver also encodes
+// a value that is not a pointer (for example, a struct field of type T, with the method on *T). The encoder
+// calls it on the address of the value, or on a copy if the value has no address. Thus, a T and a *T have
+// the same wire, and the encoder uses the method for the same types as the decoder, which calls the
+// Depolorize method of *T for a target of type T.
 type Polorizable interface {
 	Polorize() (*Polorizer, error)
 }
