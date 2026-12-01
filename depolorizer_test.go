@@ -5,6 +5,7 @@ import (
 	"log"
 	"math/big"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -80,19 +81,19 @@ func TestNewDepolorizer(t *testing.T) {
 			"null wire",
 			[]byte{0},
 			"",
-			&Depolorizer{data: readbuffer{WireNull, []byte{}}, cfg: *defaultWireConfig()},
+			&Depolorizer{data: readbuffer{WireNull, []byte{}}},
 		},
 		{
 			"posint wire",
 			[]byte{3, 1, 44},
 			"",
-			&Depolorizer{data: readbuffer{WirePosInt, []byte{1, 44}}, cfg: *defaultWireConfig()},
+			&Depolorizer{data: readbuffer{WirePosInt, []byte{1, 44}}},
 		},
 		{
 			"pack wire",
 			[]byte{14, 47, 3, 35, 1, 44, 250},
 			"",
-			&Depolorizer{data: readbuffer{WirePack, []byte{47, 3, 35, 1, 44, 250}}, cfg: *defaultWireConfig()},
+			&Depolorizer{data: readbuffer{WirePack, []byte{47, 3, 35, 1, 44, 250}}},
 		},
 		{
 			"malformed wire",
@@ -156,9 +157,10 @@ func TestDepolorizer_DepolorizeAny(t *testing.T) {
 	require.Equal(t, wire, Any{6, 98, 97, 114})
 	require.False(t, depolorizer.Done())
 
+	// A WireNull is Any{0}: the Any holds the Null element
 	wire, err = depolorizer.DepolorizeAny()
 	require.NoError(t, err)
-	require.Equal(t, wire, Any{0})
+	require.Equal(t, Any{0}, wire)
 	require.False(t, depolorizer.Done())
 
 	wire, err = depolorizer.DepolorizeAny()
@@ -182,8 +184,10 @@ func TestDepolorizer_DepolorizeRaw(t *testing.T) {
 	require.Equal(t, wire, Raw{6, 102, 111, 111})
 	require.False(t, depolorizer.Done())
 
-	_, err = depolorizer.DepolorizeRaw()
-	require.EqualError(t, err, "incompatible wire: unexpected wiretype 'null'. expected one of: {raw}")
+	// A WireNull is not a WireRaw: a Raw cannot be nil
+	wire, err = depolorizer.DepolorizeRaw()
+	require.ErrorIs(t, err, ErrNullValue)
+	require.Nil(t, wire)
 	require.False(t, depolorizer.Done())
 
 	_, err = depolorizer.DepolorizeRaw()
@@ -525,6 +529,9 @@ func TestDepolorizer_DepolorizeBigInt(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Equal(t, value, big.NewInt(-250))
 	assert.True(t, depolorizer.Done())
+
+	_, err = depolorizer.DepolorizeBigInt()
+	assert.EqualError(t, err, "insufficient data in wire for decode")
 }
 
 func TestDepolorizer_DepolorizePacked(t *testing.T) {
@@ -563,8 +570,22 @@ func TestDepolorizer_DepolorizePacked(t *testing.T) {
 		depolorizer, err := NewDepolorizer([]byte{0})
 		require.Nil(t, err)
 
-		_, err = depolorizer.DepolorizePacked()
-		assert.EqualError(t, err, "incompatible wire: unexpected wiretype 'null'. expected one of: {pack, document}")
+		// A WireNull is a nil Depolorizer, which has no elements
+		pack, err := depolorizer.DepolorizePacked()
+		require.NoError(t, err)
+		require.Nil(t, pack)
+		assert.True(t, depolorizer.Done())
+
+		assert.True(t, pack.Done())
+		assert.False(t, pack.IsNull())
+
+		_, err = pack.DepolorizeString()
+		assert.ErrorIs(t, err, ErrInsufficientWire)
+
+		_, err = pack.DepolorizePacked()
+		assert.ErrorIs(t, err, ErrInsufficientWire)
+
+		assert.ErrorIs(t, pack.Depolorize(new(*uint64)), ErrInsufficientWire)
 	})
 
 	t.Run("Incompatible", func(t *testing.T) {
@@ -572,8 +593,19 @@ func TestDepolorizer_DepolorizePacked(t *testing.T) {
 		require.Nil(t, err)
 
 		_, err = depolorizer.DepolorizePacked()
-		assert.EqualError(t, err, "incompatible wire: unexpected wiretype 'posint'. expected one of: {pack, document}")
+		assert.EqualError(t, err, "incompatible wire: unexpected wiretype 'posint'. expected one of: {null, pack, document}")
 	})
+}
+
+// TestDepolorizer_Size checks that the Depolorizer stays in the 80-byte size class of the allocator.
+// Each decode allocates a Depolorizer for the wire and one for each pack, so a larger Depolorizer
+// makes all decodes slower (a 96-byte Depolorizer costs 3 % more instructions to decode a Document).
+func TestDepolorizer_Size(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("the size is checked for 64-bit platforms only")
+	}
+
+	require.LessOrEqual(t, unsafe.Sizeof(Depolorizer{}), uintptr(80))
 }
 
 func TestDepolorizer_depolorizeInner(t *testing.T) {
@@ -584,17 +616,21 @@ func TestDepolorizer_depolorizeInner(t *testing.T) {
 		depolorizer, err = depolorizer.DepolorizePacked()
 		require.Nil(t, err)
 
-		// The inner Depolorizer inherits the configuration (and nesting depth) of its parent
+		// The inner Depolorizer inherits the nesting depth of
+		// its parent, and it tracks the packs that are unpacked from it
 		inner, err := depolorizer.depolorizeInner()
 		assert.Nil(t, err)
 
-		expected := &Depolorizer{data: readbuffer{WireNull, []byte{}}, cfg: depolorizer.cfg, depth: depolorizer.depth}
+		expected := &Depolorizer{data: readbuffer{WireNull, []byte{}}, depth: depolorizer.depth}
+		expected.track = expected
 		assert.Equal(t, expected, inner)
+		assert.Same(t, inner, inner.track)
 
 		inner, err = depolorizer.depolorizeInner()
 		assert.Nil(t, err)
 
-		expected = &Depolorizer{data: readbuffer{WirePosInt, []byte{5}}, cfg: depolorizer.cfg, depth: depolorizer.depth}
+		expected = &Depolorizer{data: readbuffer{WirePosInt, []byte{5}}, depth: depolorizer.depth}
+		expected.track = expected
 		assert.Equal(t, expected, inner)
 
 		_, err = depolorizer.depolorizeInner()
@@ -613,18 +649,28 @@ func TestDepolorizer_depolorizeInner(t *testing.T) {
 	})
 }
 
-func TestDepolorizer_ZeroValue(t *testing.T) {
+func TestDepolorizer_NullIntoValue(t *testing.T) {
 	type Object struct {
 		A string
 		B string
 	}
 
+	// A WireNull element cannot be decoded into a struct value (only into a pointer)
 	t.Run("Slice", func(t *testing.T) {
 		depolorizer, err := NewDepolorizer([]byte{14, 63, 14, 144, 1, 47, 6, 54, 112, 98, 98, 112, 98, 98})
 		require.Nil(t, err)
 
 		err = depolorizer.Depolorize(new([]Object))
-		assert.Nil(t, err)
+		require.ErrorIs(t, err, ErrNullValue)
+
+		// The same wire decodes into a slice of pointers
+		depolorizer, err = NewDepolorizer([]byte{14, 63, 14, 144, 1, 47, 6, 54, 112, 98, 98, 112, 98, 98})
+		require.Nil(t, err)
+
+		var pointers []*Object
+
+		require.NoError(t, depolorizer.Depolorize(&pointers))
+		assert.Equal(t, []*Object{{"pbb", "pbb"}, nil}, pointers)
 	})
 
 	t.Run("Array", func(t *testing.T) {
@@ -632,15 +678,23 @@ func TestDepolorizer_ZeroValue(t *testing.T) {
 		require.Nil(t, err)
 
 		err = depolorizer.Depolorize(new([2]Object))
-		assert.Nil(t, err)
+		require.ErrorIs(t, err, ErrNullValue)
 	})
 
 	t.Run("Map", func(t *testing.T) {
+		// The value is a WireNull with data, which is never canonical
 		depolorizer, err := NewDepolorizer([]byte{14, 47, 6, 0, 98, 112, 112})
 		require.Nil(t, err)
 
 		err = depolorizer.Depolorize(new(map[string]Object))
-		assert.Nil(t, err)
+		require.EqualError(t, err, "incompatible wire: unexpected data for wiretype 'null'")
+
+		// The map value is a WireNull
+		depolorizer, err = NewDepolorizer([]byte{14, 47, 6, 0})
+		require.Nil(t, err)
+
+		err = depolorizer.Depolorize(new(map[string]Object))
+		require.ErrorIs(t, err, ErrNullValue)
 	})
 
 	t.Run("Struct", func(t *testing.T) {
@@ -648,7 +702,12 @@ func TestDepolorizer_ZeroValue(t *testing.T) {
 		require.Nil(t, err)
 
 		err = depolorizer.Depolorize(new(Object))
-		assert.Nil(t, err)
+		require.ErrorIs(t, err, ErrNullValue)
+		require.EqualError(t, err, "incompatible wire: nil value")
+
+		var wireErr IncompatibleWireError
+
+		require.ErrorAs(t, err, &wireErr)
 	})
 }
 
@@ -664,6 +723,14 @@ func TestDepolorizer_IsNull(t *testing.T) {
 		{"Packed_Null", []byte{14, 31, 0}, true, true},
 		{"Packed_NotNull", []byte{14, 47, 3, 1, 44}, true, false},
 		{"Packed_Empty", []byte{14, 15}, true, false},
+		// A reserved wire type is not a WireNull
+		{"NonPacked_Reserved8", []byte{8}, false, false},
+		{"NonPacked_Reserved9", []byte{9}, false, false},
+		{"NonPacked_Reserved10", []byte{10}, false, false},
+		{"NonPacked_Reserved11", []byte{11}, false, false},
+		{"NonPacked_Reserved12", []byte{12}, false, false},
+		{"Packed_Reserved8", []byte{14, 31, 8}, true, false},
+		{"Packed_Reserved12", []byte{14, 31, 12}, true, false},
 	}
 
 	for _, tt := range tests {
