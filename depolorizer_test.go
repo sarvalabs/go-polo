@@ -593,7 +593,7 @@ func TestDepolorizer_DepolorizePacked(t *testing.T) {
 		require.Nil(t, err)
 
 		_, err = depolorizer.DepolorizePacked()
-		assert.EqualError(t, err, "incompatible wire: unexpected wiretype 'posint'. expected one of: {null, pack, document}")
+		assert.EqualError(t, err, "incompatible wire: unexpected wiretype 'posint'. expected one of: {null, pack}")
 	})
 }
 

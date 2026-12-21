@@ -1,6 +1,15 @@
 # Changelog
 
-## v0.5.0 (unreleased)
+## v0.5.1
+
+### Fixed
+
+- `DepolorizePacked` and `Unpacked` accept only a pack or a Null. They also accepted a document, so a custom
+  `Depolorize` method that unpacks a pack also decoded the same data with a document tag, and the value had
+  two wires. The reflective decoder of a struct, a slice and a map already accepted only a pack. Read a
+  document with `DepolorizeDocument`. The error for another wire type no longer lists `document`.
+
+## v0.5.0
 
 The decoder is now canonical: it accepts exactly the bytes that the encoder produces, so every value
 has one encoding. Null and UTF-8 handling follow one rule each. There are no encoding options: each type

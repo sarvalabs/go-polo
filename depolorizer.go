@@ -66,8 +66,9 @@ type Depolorizer struct {
 // NewDepolorizer returns a new Depolorizer for some given bytes.
 // Returns an error if the given bytes is malformed for a POLO wire.
 //
-// If the given data is a compound wire, the only element in the Depolorizer will be the compound data, and
-// it will need to be unwrapped into another Depolorizer with DepolorizePacked() before decoding its elements
+// If the given data is a compound wire, the only element in the Depolorizer will be the compound data.
+// Unwrap a pack into another Depolorizer with DepolorizePacked() before decoding its elements,
+// and decode a document with DepolorizeDocument()
 func NewDepolorizer(data []byte) (*Depolorizer, error) {
 	// Copy the wire so that the Depolorizer (and the byte slices
 	// it decodes) never alias a buffer that the caller may reuse
@@ -110,10 +111,11 @@ func newLoadDepolorizer(data readbuffer, depth int) (*Depolorizer, error) {
 	return &Depolorizer{pack: pack, packed: true, depth: depth}, nil
 }
 
-// Unpacked attempts to unpack a Depolorizer that contains a WirePack or WireDoc element.
+// Unpacked attempts to unpack a Depolorizer that contains a WirePack element.
 // A new Depolorizer is returned with the unpacked wire and the original Depolorizer consumes one wire element.
 // Returns a nil Depolorizer (which has no elements) if the element is a WireNull.
-// Returns an error if there are no elements left or if the element is not a WirePack, WireDoc or WireNull.
+// Returns an error if there are no elements left or if the element is not a WirePack or WireNull.
+// A WireDoc is an error: decode a document with DepolorizeDocument.
 //
 // note: this method is a wrapper around DepolorizePacked for brevity and aesthetics.
 func (depolorizer *Depolorizer) Unpacked() (*Depolorizer, error) {
@@ -476,9 +478,13 @@ func (depolorizer *Depolorizer) DepolorizeRaw() (Raw, error) {
 }
 
 // DepolorizePacked attempts to decode another Depolorizer from the Depolorizer, consuming one wire element.
-// A new Depolorizer is returned with the unpacked wire if the element is WirePack or WireDoc.
+// A new Depolorizer is returned with the unpacked wire if the element is WirePack.
 // Returns a nil Depolorizer (which has no elements) if the element is a WireNull.
-// Returns an error if there are no elements left or if the element is not WirePack, WireDoc or WireNull.
+// Returns an error if there are no elements left or if the element is not WirePack or WireNull.
+//
+// A WireDoc is an error, as it is for the reflective decoder of a struct, a slice and a map. Thus, a custom
+// Depolorize method that unpacks a pack does not also accept the same data with a document tag.
+// Decode a document with DepolorizeDocument.
 func (depolorizer *Depolorizer) DepolorizePacked() (*Depolorizer, error) {
 	// Read the next element
 	data, err := depolorizer.read()
@@ -487,7 +493,7 @@ func (depolorizer *Depolorizer) DepolorizePacked() (*Depolorizer, error) {
 	}
 
 	switch data.wire {
-	case WirePack, WireDoc:
+	case WirePack:
 		pack, err := newLoadDepolorizer(data, depolorizer.depth+1)
 		if err != nil {
 			return nil, depolorizer.fail(err)
@@ -506,7 +512,7 @@ func (depolorizer *Depolorizer) DepolorizePacked() (*Depolorizer, error) {
 		return nil, nil
 
 	default:
-		return nil, depolorizer.fail(IncompatibleWireType(data.wire, WireNull, WirePack, WireDoc))
+		return nil, depolorizer.fail(IncompatibleWireType(data.wire, WireNull, WirePack))
 	}
 }
 

@@ -2577,6 +2577,7 @@ func TestCanonical_CustomDepolorize(t *testing.T) {
 		unreadPack    = "incompatible wire: the Depolorize method of polo.scriptedDecoder did not read all elements of a pack"
 		ignoredError  = "incompatible wire: the Depolorize method of polo.scriptedDecoder returned no error " +
 			"for an element that did not decode"
+		documentTag = "incompatible wire: unexpected wiretype 'document'. expected one of: {null, pack}"
 	)
 
 	// readNothing reads nothing
@@ -2735,16 +2736,8 @@ func TestCanonical_CustomDepolorize(t *testing.T) {
 
 			return err
 		}, unreadPack},
-		{"document, read the key", Document{"a": Raw{3, 1}}.Bytes(), func(depolorizer *Depolorizer) error {
-			pack, err := depolorizer.DepolorizePacked()
-			if err != nil {
-				return err
-			}
-
-			_, err = pack.DepolorizeString()
-
-			return err
-		}, unreadPack},
+		// A method that unpacks its element accepts only a pack, not the same data with a document tag
+		{"pack with a document tag, read all elements", hexWire(t, "0d3f031323010203"), readAll, documentTag},
 		{"nested packs, read all elements", lists, readNested(2, 2), ""},
 		{"nested packs, first inner pack is not read", lists, readNested(1, 2), unreadPack},
 		{"nested packs, second inner pack is not read", lists, readNested(2, 1), unreadPack},
